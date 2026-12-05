@@ -5,13 +5,14 @@ from datetime import datetime
 import math
 from pathlib import Path
 import re
+import textwrap
 import unicodedata
 
 from m231pro.core.simulation import Sample, force_from_kn
 from m231pro.core.storage import StoredRun
 
 
-PAGE_WIDTH = 842.0
+PAGE_WIDTH = 806.0
 PAGE_HEIGHT = 595.0
 MARGIN = 36.0
 ROWS_PER_PAGE = 22
@@ -23,6 +24,7 @@ ACTION_LABELS = {
     "descompressao": "Retorno",
     "manter": "Manter posição",
     "aguardar_descompressao": "Espera",
+    "aguardar_etapa": "Espera após etapa",
     "limite_seguranca": "Limite de segurança",
 }
 
@@ -33,6 +35,29 @@ class _ReportProfile:
     graph_title: str
     x_label: str
     use_time_axis: bool
+
+
+@dataclass(frozen=True)
+class ReportDrawCommand:
+    """Comando vetorial compartilhado pelo PDF e pela pré-visualização."""
+
+    kind: str
+    coordinates: tuple[float, ...]
+    color: tuple[float, float, float] = (0, 0, 0)
+    width: float = 0.0
+    text: str = ""
+    size: float = 0.0
+    bold: bool = False
+    align: str = "left"
+
+
+@dataclass(frozen=True)
+class ReportPreviewPage:
+    """Página vetorial pronta para ser exibida sem criar um PDF temporário."""
+
+    width: float
+    height: float
+    commands: tuple[ReportDrawCommand, ...]
 
 
 _REPORT_PROFILES = {
@@ -71,6 +96,14 @@ def _clean_text(value: object) -> str:
     return text
 
 
+def _display_mode(mode: object) -> str:
+    """Exibe somente a disponibilidade usada no relatório."""
+    normalized_mode = _clean_text(mode).casefold()
+    if "local" in normalized_mode or "offline" in normalized_mode:
+        return "Offline"
+    return "Online"
+
+
 def _report_profile(specimen_type: str) -> _ReportProfile:
     profile = _REPORT_PROFILES.get(specimen_type)
     if profile is not None:
@@ -104,20 +137,35 @@ def report_filename(run: StoredRun) -> str:
 
 def generate_run_report_pdf(path: str | Path, run: StoredRun) -> None:
     """Gera um PDF autônomo conforme o tipo do ensaio."""
-    acquired = [sample for sample in run.samples if sample.acquired]
     document = _PdfDocument()
-    pages: list[bytes] = [_summary_page(run, acquired)]
-    if acquired:
-        for start in range(0, len(acquired), ROWS_PER_PAGE):
-            pages.append(_data_page(run, acquired[start : start + ROWS_PER_PAGE], start))
-    else:
-        pages.append(_data_page(run, [], 0))
+    pages = [canvas.render() for canvas in _run_report_canvases(run)]
     document.write(
         path,
         pages,
         title=f"Relatório do ensaio #{run.id} - {_clean_text(run.program.name)}",
         subject="Relatório de ensaio M231",
     )
+
+
+def report_preview_pages(run: StoredRun) -> tuple[ReportPreviewPage, ...]:
+    """Monta uma prévia fiel do relatório sem gravar arquivos no disco."""
+    return tuple(
+        ReportPreviewPage(PAGE_WIDTH, PAGE_HEIGHT, tuple(canvas.preview_commands))
+        for canvas in _run_report_canvases(run)
+    )
+
+
+def _run_report_canvases(run: StoredRun) -> list["_PdfCanvas"]:
+    acquired = [sample for sample in run.samples if sample.acquired]
+    pages = [_summary_canvas(run, acquired)]
+    if acquired:
+        for start in range(0, len(acquired), ROWS_PER_PAGE):
+            pages.append(
+                _data_canvas(run, acquired[start : start + ROWS_PER_PAGE], start)
+            )
+    else:
+        pages.append(_data_canvas(run, [], 0))
+    return pages
 
 
 def _configuration_lines(run: StoredRun, profile: _ReportProfile) -> list[str]:
@@ -148,7 +196,7 @@ def _configuration_lines(run: StoredRun, profile: _ReportProfile) -> list[str]:
         f"Ciclos: {program.cycles}",
         f"Aquisição: a cada {_number(program.acquisition_interval_mm)} mm",
         f"Espera antes do retorno: {_number(program.wait_before_decompression_s)} s",
-        f"Modo: {_clean_text(run.mode)}",
+        f"Modo: {_display_mode(run.mode)}",
     ]
 
 
@@ -160,7 +208,7 @@ def _traction_speed(program: object) -> float:
     return 0.0
 
 
-def _summary_page(run: StoredRun, samples: list[Sample]) -> bytes:
+def _summary_canvas(run: StoredRun, samples: list[Sample]) -> "_PdfCanvas":
     canvas = _PdfCanvas()
     program = run.program
     profile = _report_profile(program.specimen_type)
@@ -170,7 +218,7 @@ def _summary_page(run: StoredRun, samples: list[Sample]) -> bytes:
     canvas.fill_rect(MARGIN, 449, PAGE_WIDTH - 2 * MARGIN, 56, (0.94, 0.96, 0.98))
     summary = [
         ("Estado", _clean_text(run.status)),
-        ("Modo", _clean_text(run.mode)),
+        ("Modo", _display_mode(run.mode)),
         ("Aquisições", str(len(samples))),
         ("Duração", _number(max((item.time_s for item in samples), default=0.0)) + " s"),
         ("Carga máxima", _force(max((abs(item.force_kn) for item in samples), default=0.0), unit)),
@@ -180,18 +228,36 @@ def _summary_page(run: StoredRun, samples: list[Sample]) -> bytes:
     for index, (label, value) in enumerate(summary):
         x = MARGIN + index * column_width + 8
         canvas.text(x, 484, label, 7.5, color=(0.35, 0.39, 0.43))
-        canvas.text(x, 465, _clip(value, 26), 10, bold=True, color=(0.08, 0.18, 0.28))
+        canvas.text(
+            x,
+            465,
+            _fit_text(value, column_width - 16, 10),
+            10,
+            bold=True,
+            color=(0.08, 0.18, 0.28),
+        )
 
     canvas.text(MARGIN, 428, "Configuração do ensaio", 11, bold=True, color=(0.08, 0.31, 0.50))
     for index, value in enumerate(_configuration_lines(run, profile)):
         x = MARGIN + (index % 3) * 257
-        y = 407 - (index // 3) * 18
-        canvas.text(x, y, value, 8.5, color=(0.16, 0.18, 0.20))
+        y = 407 - (index // 3) * 20
+        for line_index, line in enumerate(_wrap_text(value, 50, max_lines=2)):
+            canvas.text(
+                x,
+                y - line_index * 10,
+                line,
+                8.5,
+                color=(0.16, 0.18, 0.20),
+            )
 
     canvas.text(
         MARGIN,
         328,
-        f"{profile.graph_title} ({unit} × {'s' if profile.use_time_axis else 'mm'})",
+        _fit_text(
+            f"{profile.graph_title} ({unit} × {'s' if profile.use_time_axis else 'mm'})",
+            PAGE_WIDTH - 2 * MARGIN,
+            11,
+        ),
         11,
         bold=True,
         color=(0.08, 0.31, 0.50),
@@ -208,10 +274,14 @@ def _summary_page(run: StoredRun, samples: list[Sample]) -> bytes:
         x_label=profile.x_label,
     )
     _footer(canvas, 1, 1 + max(1, math.ceil(len(samples) / ROWS_PER_PAGE)))
-    return canvas.render()
+    return canvas
 
 
-def _data_page(run: StoredRun, samples: list[Sample], offset: int) -> bytes:
+def _data_canvas(
+    run: StoredRun,
+    samples: list[Sample],
+    offset: int,
+) -> "_PdfCanvas":
     canvas = _PdfCanvas()
     unit = run.program.force_unit
     profile = _report_profile(run.program.specimen_type)
@@ -234,7 +304,14 @@ def _data_page(run: StoredRun, samples: list[Sample], offset: int) -> bytes:
     top = 510.0
     canvas.fill_rect(MARGIN, top, table_width, 23, (0.08, 0.31, 0.50))
     for label, width in columns:
-        canvas.text(x + 5, top + 8, label, 7.5, bold=True, color=(1, 1, 1))
+        canvas.text(
+            x + 5,
+            top + 8,
+            _fit_text(label, width - 10, 7.5),
+            7.5,
+            bold=True,
+            color=(1, 1, 1),
+        )
         x += width
 
     if not samples:
@@ -259,7 +336,7 @@ def _data_page(run: StoredRun, samples: list[Sample], offset: int) -> bytes:
             x += width
         canvas.line(MARGIN, y, MARGIN + table_width, y, color=(0.84, 0.86, 0.88), width=0.35)
     _footer(canvas, page_number, total_pages)
-    return canvas.render()
+    return canvas
 
 
 def _header(canvas: "_PdfCanvas", run: StoredRun, section: str) -> None:
@@ -268,7 +345,13 @@ def _header(canvas: "_PdfCanvas", run: StoredRun, section: str) -> None:
     canvas.text(PAGE_WIDTH - MARGIN, 558, f"RELATÓRIO #{run.id}", 11, bold=True, align="right", color=(0.04, 0.25, 0.42))
     canvas.text(PAGE_WIDTH - MARGIN, 541, _format_date(run.started_at), 8, align="right", color=(0.35, 0.39, 0.43))
     canvas.line(MARGIN, 532, PAGE_WIDTH - MARGIN, 532, color=(0.08, 0.31, 0.50), width=1.2)
-    canvas.text(MARGIN, 518, _clip(run.program.name, 85), 10.5, bold=True)
+    canvas.text(
+        MARGIN,
+        518,
+        _fit_text(run.program.name, PAGE_WIDTH - 2 * MARGIN, 10.5),
+        10.5,
+        bold=True,
+    )
 
 
 def _footer(canvas: "_PdfCanvas", page: int, total: int) -> None:
@@ -354,9 +437,34 @@ def _clip(value: object, length: int) -> str:
     return text if len(text) <= length else text[: max(1, length - 1)] + "…"
 
 
+def _fit_text(value: object, width: float, size: float) -> str:
+    """Limita um texto à largura disponível sem invadir o próximo campo."""
+    max_chars = max(1, int(float(width) / (float(size) * 0.56)))
+    return _clip(value, max_chars)
+
+
+def _wrap_text(value: object, max_chars: int, *, max_lines: int) -> list[str]:
+    """Quebra textos longos e corta somente o excesso final."""
+    text = _clean_text(value).strip()
+    if not text:
+        return [""]
+    lines = textwrap.wrap(
+        text,
+        width=max(1, int(max_chars)),
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
+    if len(lines) <= max_lines:
+        return lines
+    visible = lines[: max(1, max_lines - 1)]
+    visible.append(_clip(lines[max_lines - 1], max_chars))
+    return visible
+
+
 class _PdfCanvas:
     def __init__(self) -> None:
         self.commands: list[str] = []
+        self.preview_commands: list[ReportDrawCommand] = []
 
     def text(
         self,
@@ -370,6 +478,17 @@ class _PdfCanvas:
         color: tuple[float, float, float] = (0, 0, 0),
     ) -> None:
         text = _clean_text(value)
+        self.preview_commands.append(
+            ReportDrawCommand(
+                "text",
+                (x, y),
+                color=color,
+                text=text,
+                size=size,
+                bold=bold,
+                align=align,
+            )
+        )
         approximate_width = len(text) * size * 0.49
         if align == "right":
             x -= approximate_width
@@ -383,6 +502,9 @@ class _PdfCanvas:
         )
 
     def line(self, x1: float, y1: float, x2: float, y2: float, *, color: tuple[float, float, float], width: float) -> None:
+        self.preview_commands.append(
+            ReportDrawCommand("line", (x1, y1, x2, y2), color=color, width=width)
+        )
         self.commands.append(
             f"{color[0]:.3f} {color[1]:.3f} {color[2]:.3f} RG {width:.2f} w "
             f"{x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l S"
@@ -391,6 +513,14 @@ class _PdfCanvas:
     def polyline(self, points: list[tuple[float, float]], *, color: tuple[float, float, float], width: float) -> None:
         if not points:
             return
+        self.preview_commands.append(
+            ReportDrawCommand(
+                "polyline",
+                tuple(value for point in points for value in point),
+                color=color,
+                width=width,
+            )
+        )
         path = [f"{points[0][0]:.2f} {points[0][1]:.2f} m"]
         path.extend(f"{x:.2f} {y:.2f} l" for x, y in points[1:])
         self.commands.append(
@@ -400,12 +530,25 @@ class _PdfCanvas:
         )
 
     def fill_rect(self, x: float, y: float, width: float, height: float, color: tuple[float, float, float]) -> None:
+        self.preview_commands.append(
+            ReportDrawCommand(
+                "fill_rect", (x, y, width, height), color=color
+            )
+        )
         self.commands.append(
             f"{color[0]:.3f} {color[1]:.3f} {color[2]:.3f} rg "
             f"{x:.2f} {y:.2f} {width:.2f} {height:.2f} re f"
         )
 
     def stroke_rect(self, x: float, y: float, rect_width: float, rect_height: float, *, color: tuple[float, float, float], width: float) -> None:
+        self.preview_commands.append(
+            ReportDrawCommand(
+                "stroke_rect",
+                (x, y, rect_width, rect_height),
+                color=color,
+                width=width,
+            )
+        )
         self.commands.append(
             f"{color[0]:.3f} {color[1]:.3f} {color[2]:.3f} RG {width:.2f} w "
             f"{x:.2f} {y:.2f} {rect_width:.2f} {rect_height:.2f} re S"

@@ -180,6 +180,35 @@ class TestSimulationEngine(unittest.TestCase):
         self.assertEqual(1, len(wait_events))
         self.assertAlmostEqual(wait_end, wait_events[0].time_s, places=6)
 
+    def test_waits_configured_time_after_each_step(self):
+        program = compression_return_template()
+        program.wait_before_decompression_s = 0
+        program.steps[0].wait_after_s = 3.5
+        samples = list(SimulationEngine(program, sample_period_s=0.1).samples())
+
+        compression_end = next(
+            sample.time_s
+            for sample in samples
+            if sample.action == "compressao" and sample.position_mm == 50.0
+        )
+        wait_events = [
+            sample for sample in samples if sample.action == "aguardar_etapa"
+        ]
+        decompression_start = next(
+            sample.time_s for sample in samples if sample.action == "descompressao"
+        )
+
+        self.assertAlmostEqual(3.5, wait_events[-1].time_s - compression_end, places=6)
+        self.assertGreater(decompression_start, wait_events[-1].time_s)
+        self.assertEqual(1, len([sample for sample in wait_events if sample.acquired]))
+
+    def test_rejects_negative_wait_after_step(self):
+        program = compression_return_template()
+        program.steps[0].wait_after_s = -0.1
+
+        with self.assertRaisesRegex(ValueError, "espera após a etapa"):
+            program.validate()
+
     def test_export_timeline_for_reported_500_mm_scenario_is_consistent(self):
         program = TestProgram(
             name="Cenario 500 mm",
@@ -279,6 +308,7 @@ class TestSimulationEngine(unittest.TestCase):
 
     def test_program_round_trip_json(self):
         original = compression_return_template()
+        original.steps[0].wait_after_s = 4.25
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "ensaio.json"
             original.save(path)

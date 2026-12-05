@@ -6,8 +6,10 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import queue
+import secrets
 import threading
 import time
 import tkinter as tk
@@ -15,16 +17,33 @@ from tkinter import filedialog, messagebox, ttk
 
 from m231pro.config import (
     APP_ICON,
+    DATA_ROOT,
     DRIVER_ROOT,
     LAST_IMPORTED_PROGRAM,
     PROJECT_ROOT,
     RESULTS_DATABASE,
 )
-from m231pro.core.reporting import generate_run_report_pdf, report_filename
+from m231pro.core.reporting import (
+    ReportPreviewPage,
+    generate_run_report_pdf,
+    report_filename,
+    report_preview_pages,
+)
+from m231pro.core.process_control import terminate_other_m231pro_processes
 from m231pro.core.storage import ResultsRepository
 from m231pro.hardware.backend import LocalMachineBackend, MachineController, MachineState
 from m231pro.hardware.ftdi import FtdiProbeResult, probe_project_ftdi
 from m231pro.hardware.m231 import NativeM231Backend
+from remote_control.identity import machine_credential, station_id
+from remote_control.pairing import (
+    STATION_HEARTBEAT_INTERVAL_S,
+    complete_station_command,
+    fetch_station_command,
+    render_qr_png,
+    request_pairing,
+    send_station_heartbeat,
+)
+from remote_control.models import Recipe, StationPolicy
 
 from m231pro.core.simulation import (
     FORCE_UNITS,
@@ -51,17 +70,20 @@ ACTION_LABELS = {
     "descompressao": "Descompressão/retorno",
     "manter": "Manter posição",
     "aguardar_descompressao": "Espera antes da descompressão",
+    "aguardar_etapa": "Espera após a etapa",
     "limite_seguranca": "PARADA POR CARGA",
 }
 LABEL_ACTIONS = {
     label: action
     for action, label in ACTION_LABELS.items()
-    if action not in ("aguardar_descompressao", "limite_seguranca")
+    if action not in ("aguardar_descompressao", "aguardar_etapa", "limite_seguranca")
 }
 
 AUTO_CONNECT_INITIAL_DELAY_MS = 250
 AUTO_CONNECT_RETRY_MS = 3000
 CONNECT_RESULT_POLL_MS = 50
+REMOTE_HEARTBEAT_INTERVAL_MS = int(STATION_HEARTBEAT_INTERVAL_S * 1000)
+REMOTE_COMMAND_POLL_MS = 500
 
 
 def apply_application_icon(window: tk.Misc) -> None:
@@ -208,6 +230,94 @@ def maximize_main_window(window: tk.Tk) -> None:
     window.state("zoomed")
 
 
+def center_window_on_screen(window: tk.Misc) -> None:
+    """Centraliza uma janela usando o tamanho solicitado pelos seus controles."""
+    window.update_idletasks()
+    width = window.winfo_reqwidth()
+    height = window.winfo_reqheight()
+    x = max(0, (window.winfo_screenwidth() - width) // 2)
+    y = max(0, (window.winfo_screenheight() - height) // 2)
+    window.geometry(f"{width}x{height}+{x}+{y}")
+
+
+def _preview_color(color: tuple[float, float, float]) -> str:
+    values = [max(0, min(255, round(component * 255))) for component in color]
+    return "#" + "".join(f"{value:02x}" for value in values)
+
+
+def draw_report_preview_page(canvas: tk.Canvas, page: ReportPreviewPage) -> None:
+    """Desenha no Tk a mesma página vetorial usada para gerar o PDF."""
+    canvas.delete("all")
+    canvas_width = max(canvas.winfo_width(), 1)
+    canvas_height = max(canvas.winfo_height(), 1)
+    padding = 24.0
+    available_width = max(canvas_width - 2 * padding, 1)
+    available_height = max(canvas_height - 2 * padding, 1)
+    scale = min(available_width / page.width, available_height / page.height)
+    origin_x = (canvas_width - page.width * scale) / 2
+    origin_y = (canvas_height - page.height * scale) / 2
+
+    def point(x: float, y: float) -> tuple[float, float]:
+        return origin_x + x * scale, origin_y + (page.height - y) * scale
+
+    canvas.create_rectangle(
+        origin_x,
+        origin_y,
+        origin_x + page.width * scale,
+        origin_y + page.height * scale,
+        fill="white",
+        outline="#aeb4ba",
+    )
+    for command in page.commands:
+        color = _preview_color(command.color)
+        if command.kind == "text":
+            x, y = point(*command.coordinates)
+            anchor = {"left": "sw", "center": "s", "right": "se"}[command.align]
+            font_size = max(5, round(command.size * scale))
+            font = ("Arial", font_size, "bold" if command.bold else "normal")
+            canvas.create_text(
+                x,
+                y,
+                text=command.text,
+                fill=color,
+                font=font,
+                anchor=anchor,
+            )
+        elif command.kind in ("line", "polyline"):
+            coordinates = command.coordinates
+            points = []
+            for index in range(0, len(coordinates), 2):
+                points.extend(point(coordinates[index], coordinates[index + 1]))
+            line_width = max(1.0, command.width * scale)
+            if command.kind == "polyline" and len(points) == 2:
+                x, y = points
+                radius = max(1.5, line_width)
+                canvas.create_oval(
+                    x - radius,
+                    y - radius,
+                    x + radius,
+                    y + radius,
+                    fill=color,
+                    outline=color,
+                )
+            else:
+                canvas.create_line(*points, fill=color, width=line_width)
+        elif command.kind in ("fill_rect", "stroke_rect"):
+            x, y, width, height = command.coordinates
+            left, bottom = point(x, y)
+            right, top = point(x + width, y + height)
+            options = (
+                {"fill": color, "outline": color}
+                if command.kind == "fill_rect"
+                else {
+                    "fill": "",
+                    "outline": color,
+                    "width": max(1.0, command.width * scale),
+                }
+            )
+            canvas.create_rectangle(left, top, right, bottom, **options)
+
+
 def write_results_csv(
     path: str | Path,
     samples: list[Sample],
@@ -320,13 +430,34 @@ class TestProLabApp(tk.Tk):
         self._telemetry_stop = threading.Event()
         self._telemetry_thread: threading.Thread | None = None
         self._physical_telemetry_async = False
+        self._remote_presence_enabled = False
+        self._remote_presence_job: str | None = None
+        self._remote_presence_thread: threading.Thread | None = None
+        self._remote_presence_results: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._remote_command_enabled = False
+        self._remote_command_job: str | None = None
+        self._remote_command_thread: threading.Thread | None = None
+        self._remote_command_results: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._remote_prepared_runs: dict[str, TestProgram] = {}
+        self._remote_recipe_data: dict[str, object] | None = None
+        self._remote_next_run_id = ""
+        self._remote_run_id = ""
+        self._remote_run_started_at = ""
+        self._remote_run_finished_at = ""
+        self._remote_run_status = ""
+        self._remote_run_samples: list[dict[str, object]] = []
+        self._remote_run_last_sample_at = -1.0
+        self._remote_server_url = ""
+        self._remote_station_id = ""
+        self._remote_authorization = ""
         self._closing = False
         self.machine = MachineController()
         self.repository = ResultsRepository(RESULTS_DATABASE)
         self._build_style()
         self._build_ui()
         self._load_program_to_ui()
-        self.protocol("WM_DELETE_WINDOW", self._close_app)
+        self._sync_remote_recipe_from_program()
+        self.protocol("WM_DELETE_WINDOW", self._terminate_old_processes)
         self.after(0, self._recover_checkpoint)
         self.after(100, self._poll_machine)
         self.status_var.set("Procurando a máquina automaticamente...")
@@ -409,6 +540,11 @@ class TestProLabApp(tk.Tk):
             toolbar,
             text="Configurações do ensaio",
             command=self._show_test_settings,
+        ).pack(side="left", padx=4)
+        ttk.Button(
+            toolbar,
+            text="Controle remoto",
+            command=self._show_app_pairing,
         ).pack(side="left", padx=4)
         connection_label, _connection_detail = machine_connection_presentation(None)
         self.hardware_var = tk.StringVar(value=connection_label)
@@ -752,6 +888,606 @@ class TestProLabApp(tk.Tk):
         program = self.__dict__.get("program")
         return program.force_unit if program is not None else "kN"
 
+    def _show_app_pairing(self) -> None:
+        current = getattr(self, "_pairing_window", None)
+        if current is not None and current.winfo_exists():
+            current.lift()
+            current.focus_force()
+            return
+
+        public_station_id = station_id()
+        legacy_token = os.environ.get("M231_REMOTE_STATION_TOKEN", "").strip()
+        # O vínculo usa a credencial derivada da máquina; não depende de
+        # segredo de pareamento ou de configuração manual de localização.
+        authorization = legacy_token or machine_credential()
+
+        server_url = os.environ.get(
+            "M231_REMOTE_PUBLIC_URL",
+            "https://merotec.online/api/m231-remote/v1",
+        ).rstrip("/")
+        self._remote_server_url = server_url
+        self._remote_station_id = public_station_id
+        self._remote_authorization = authorization
+        window = tk.Toplevel(self)
+        window.withdraw()
+        self._pairing_window = window
+        apply_application_icon(window)
+        window.title("Vincular aplicativo à estação")
+        window.resizable(False, False)
+        window.transient(self)
+        window.protocol("WM_DELETE_WINDOW", lambda: self._close_pairing_window(window))
+        content = ttk.Frame(window, padding=9)
+        content.pack(fill="both", expand=True)
+        ttk.Label(
+            content,
+            text="Preparando QR Code seguro...",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(pady=15, padx=18)
+        center_window_on_screen(window)
+        window.deiconify()
+        pairing_results: queue.Queue[tuple[str, object]] = queue.Queue()
+
+        def load_pairing() -> None:
+            image_path = DATA_ROOT / f".m231-pairing-{public_station_id}-{id(window)}.png"
+            try:
+                result = request_pairing(
+                    server_url,
+                    public_station_id=public_station_id,
+                    authorization=authorization,
+                    # O primeiro heartbeat tambem precisa carregar a receita.
+                    # O app consulta o estado logo apos reivindicar o QR e nao
+                    # deve depender do proximo ciclo de presenca para recebe-la.
+                    status={**self._remote_presence_status(), "pairing": True},
+                )
+                render_qr_png(str(result["pairing_uri"]), image_path)
+            except (OSError, RuntimeError, KeyError, ValueError) as error:
+                pairing_results.put(("error", (image_path, str(error))))
+                return
+            pairing_results.put(("ready", (image_path, public_station_id, result)))
+
+        threading.Thread(target=load_pairing, name="m231-pairing", daemon=True).start()
+        self.after(50, self._poll_pairing_result, window, pairing_results)
+
+    def _poll_pairing_result(
+        self,
+        window: tk.Toplevel,
+        pairing_results: queue.Queue[tuple[str, object]],
+    ) -> None:
+        try:
+            status, payload = pairing_results.get_nowait()
+        except queue.Empty:
+            if not self._closing:
+                self.after(50, self._poll_pairing_result, window, pairing_results)
+            return
+        if status == "error":
+            image_path, detail = payload
+            self._show_pairing_error(window, image_path, detail)
+            return
+        image_path, public_station_id, result = payload
+        self._start_remote_presence()
+        self._display_pairing_qr(window, image_path, public_station_id, result)
+
+    def _remote_presence_status(self) -> dict[str, object]:
+        machine_state = self.__dict__.get("_last_machine_state")
+        running = bool(self.__dict__.get("_running", False))
+        paused = bool(self.__dict__.get("_paused", False))
+        state = getattr(machine_state, "value", machine_state) or (
+            "running" if running else "standby"
+        )
+        machine = self.__dict__.get("machine")
+        backend = getattr(machine, "backend", None)
+        status: dict[str, object] = {
+            "state": str(state),
+            "remote_enabled": True,
+            "running": running,
+            "paused": paused,
+            "hardware_connected": bool(
+                backend and getattr(backend, "is_physical", False)
+            ),
+        }
+        telemetry = self.__dict__.get("_last_machine_telemetry")
+        elapsed_s = float(getattr(telemetry, "elapsed_s", 0.0) or 0.0)
+        if running and float(self.__dict__.get("_started_monotonic", 0.0)) > 0:
+            reference = self.__dict__.get("_pause_started_monotonic")
+            clock = reference if reference is not None else time.monotonic()
+            elapsed_s = max(0.0, float(clock) - float(self._started_monotonic))
+        status["telemetry"] = {
+            "timestamp": float(getattr(telemetry, "timestamp", time.time())),
+            "force_kn": float(getattr(telemetry, "force_kn", self.__dict__.get("_last_force_kn", 0.0))),
+            "position_mm": float(getattr(telemetry, "position_mm", self.__dict__.get("_last_machine_position", 0.0) or 0.0)),
+            "displacement_mm": float(getattr(telemetry, "displacement_mm", 0.0)),
+            "elapsed_s": elapsed_s,
+        }
+        remote_run_id = self.__dict__.get("_remote_run_id", "")
+        remote_run_samples = self.__dict__.get("_remote_run_samples", [])
+        remote_run_last_sample_at = float(
+            self.__dict__.get("_remote_run_last_sample_at", -1.0)
+        )
+        if remote_run_id:
+            if running:
+                sample_time = max(0.0, elapsed_s)
+                if sample_time > remote_run_last_sample_at + 0.05:
+                    remote_run_samples.append(
+                        {
+                            "time_s": round(sample_time, 3),
+                            "force_kn": float(status["telemetry"]["force_kn"]),
+                            "position_mm": float(status["telemetry"]["position_mm"]),
+                            "displacement_mm": float(status["telemetry"]["displacement_mm"]),
+                        }
+                    )
+                    self._remote_run_last_sample_at = sample_time
+                    self._remote_run_samples = remote_run_samples[-600:]
+            status["run"] = {
+                "id": remote_run_id,
+                "state": self.__dict__.get("_remote_run_status", "") or ("running" if running else "standby"),
+                "started_at": self.__dict__.get("_remote_run_started_at", ""),
+                "finished_at": self.__dict__.get("_remote_run_finished_at", ""),
+                "samples": list(self.__dict__.get("_remote_run_samples", [])),
+            }
+        recipe_data = self.__dict__.get("_remote_recipe_data")
+        status["recipe"] = recipe_data if isinstance(recipe_data, dict) else None
+        status["recipe_digest"] = None
+        if isinstance(recipe_data, dict):
+            recipe = Recipe.from_dict(recipe_data)
+            status["recipe"] = self._remote_recipe_payload(recipe)
+            status["recipe_digest"] = recipe.digest
+        return status
+
+    def _mark_remote_run_finished(self, status: str) -> None:
+        if not self.__dict__.get("_remote_run_id", "") or self.__dict__.get(
+            "_remote_run_finished_at", ""
+        ):
+            return
+        telemetry = self.__dict__.get("_last_machine_telemetry")
+        if telemetry is not None:
+            elapsed_s = max(0.0, float(getattr(telemetry, "elapsed_s", 0.0) or 0.0))
+            samples = self.__dict__.get("_remote_run_samples", [])
+            if not samples or elapsed_s > self.__dict__.get("_remote_run_last_sample_at", -1.0) + 0.05:
+                samples.append(
+                    {
+                        "time_s": round(elapsed_s, 3),
+                        "force_kn": float(getattr(telemetry, "force_kn", 0.0)),
+                        "position_mm": float(getattr(telemetry, "position_mm", 0.0)),
+                        "displacement_mm": float(getattr(telemetry, "displacement_mm", 0.0)),
+                    }
+                )
+                self._remote_run_samples = samples[-600:]
+        self._remote_run_status = status
+        self._remote_run_finished_at = datetime.now(timezone.utc).isoformat()
+
+    def _start_remote_presence(self) -> None:
+        if self._closing or not self._remote_server_url or not self._remote_authorization:
+            return
+        self._remote_presence_enabled = True
+        self._remote_command_enabled = True
+        if self._remote_presence_job is None:
+            self._remote_presence_job = self.after(0, self._remote_presence_tick)
+        if self._remote_command_job is None:
+            self._remote_command_job = self.after(0, self._remote_command_tick)
+
+    def _remote_command_tick(self) -> None:
+        self._remote_command_job = None
+        if not self._remote_command_enabled or self._closing:
+            return
+        if self._remote_command_thread is not None and self._remote_command_thread.is_alive():
+            self._remote_command_job = self.after(100, self._remote_command_tick)
+            return
+
+        def worker() -> None:
+            try:
+                command = fetch_station_command(
+                    self._remote_server_url,
+                    public_station_id=self._remote_station_id,
+                    authorization=self._remote_authorization,
+                )
+                self._remote_command_results.put(("ok", command))
+            except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+                self._remote_command_results.put(("error", error))
+
+        self._remote_command_thread = threading.Thread(
+            target=worker,
+            name="m231-remote-command-poll",
+            daemon=True,
+        )
+        self._remote_command_thread.start()
+        self._remote_command_job = self.after(50, self._poll_remote_command)
+
+    def _poll_remote_command(self) -> None:
+        if not self._remote_command_enabled or self._closing:
+            return
+        try:
+            result, payload = self._remote_command_results.get_nowait()
+        except queue.Empty:
+            if self._remote_command_thread is not None and self._remote_command_thread.is_alive():
+                self._remote_command_job = self.after(100, self._poll_remote_command)
+            else:
+                self._remote_command_job = self.after(
+                    REMOTE_COMMAND_POLL_MS,
+                    self._remote_command_tick,
+                )
+            return
+        self._remote_command_thread = None
+        if result == "error":
+            self._remote_command_job = self.after(
+                REMOTE_HEARTBEAT_INTERVAL_MS,
+                self._remote_command_tick,
+            )
+            return
+        command = payload if isinstance(payload, dict) else {}
+        if command.get("command_id"):
+            self._execute_remote_command(command)
+        self._remote_command_job = self.after(REMOTE_COMMAND_POLL_MS, self._remote_command_tick)
+
+    def _remote_command_status(self) -> dict[str, object]:
+        status = self._remote_presence_status()
+        status["remote_command_listener"] = True
+        return status
+
+    @staticmethod
+    def _remote_recipe_payload(recipe: Recipe) -> dict[str, object]:
+        data = recipe.as_dict()
+        data["steps"] = [dict(step) for step in data["steps"]]
+        data["load_profile"] = [dict(point) for point in data["load_profile"]]
+        return data
+
+    @classmethod
+    def _program_to_remote_recipe(
+        cls, program: TestProgram
+    ) -> dict[str, object] | None:
+        """Converte o programa vigente para o formato sincronizado com o app."""
+        steps: list[dict[str, object]] = []
+        # Programas antigos gravam a velocidade da descompressao como zero.
+        # O motor local ja trata esse caso reutilizando a ultima velocidade de
+        # movimento; a receita remota precisa receber o mesmo valor valido.
+        last_motion_speed = 100.0
+        for item in program.steps:
+            if item.action == "compressao":
+                if item.speed_mm_min > 0:
+                    last_motion_speed = item.speed_mm_min
+                steps.append(
+                    {
+                        "action": "move",
+                        "target_position_mm": item.target_position_mm,
+                        "speed_mm_min": item.speed_mm_min,
+                        "wait_after_s": item.wait_after_s,
+                    }
+                )
+            elif item.action == "tracao":
+                if item.speed_mm_min > 0:
+                    last_motion_speed = item.speed_mm_min
+                steps.append(
+                    {
+                        "action": "move",
+                        "target_position_mm": motion_target_position(
+                            program.initial_position_mm,
+                            item.action,
+                            item.target_position_mm,
+                        ),
+                        "speed_mm_min": item.speed_mm_min,
+                        "wait_after_s": item.wait_after_s,
+                    }
+                )
+            elif item.action == "descompressao":
+                steps.append(
+                    {
+                        "action": "return",
+                        "speed_mm_min": (
+                            item.speed_mm_min
+                            if item.speed_mm_min > 0
+                            else last_motion_speed
+                        ),
+                        "wait_after_s": item.wait_after_s,
+                    }
+                )
+            elif item.action == "manter":
+                steps.append(
+                    {
+                        "action": "hold",
+                        "duration_s": item.duration_s,
+                        "wait_after_s": item.wait_after_s,
+                    }
+                )
+            else:
+                return None
+        try:
+            recipe = Recipe.from_dict(
+                {
+                    "name": program.name,
+                    "force_limit_kn": program.force_limit_kn,
+                    "wait_before_decompression_s": program.wait_before_decompression_s,
+                    "target_force_kn": program.target_force_kn,
+                    "load_profile": [dict(point) for point in program.load_profile],
+                    "steps": steps,
+                }
+            )
+            recipe.validate(StationPolicy())
+        except (RuntimeError, TypeError, ValueError):
+            return None
+        return cls._remote_recipe_payload(recipe)
+
+    def _sync_remote_recipe_from_program(self) -> None:
+        self._remote_recipe_data = self._program_to_remote_recipe(self.program)
+
+    def _remote_recipe_to_program(self, recipe_data: dict[str, object]) -> TestProgram:
+        recipe = Recipe.from_dict(recipe_data)
+        recipe.validate(StationPolicy())
+        steps: list[TestStep] = []
+        for item in recipe.steps:
+            if item.action == "move":
+                steps.append(
+                    TestStep(
+                        "compressao",
+                        target_position_mm=float(item.target_position_mm or 0.0),
+                        speed_mm_min=float(item.speed_mm_min or 100.0),
+                        wait_after_s=item.wait_after_s,
+                    )
+                )
+            elif item.action == "hold":
+                steps.append(
+                    TestStep(
+                        "manter",
+                        duration_s=float(item.duration_s or 0.0),
+                        wait_after_s=item.wait_after_s,
+                    )
+                )
+            else:
+                steps.append(TestStep("descompressao", wait_after_s=item.wait_after_s))
+        program = TestProgram(
+            name=recipe.name,
+            force_limit_kn=recipe.force_limit_kn,
+            steps=steps,
+            wait_before_decompression_s=recipe.wait_before_decompression_s,
+            target_force_kn=recipe.target_force_kn,
+            load_profile=[dict(point) for point in recipe.load_profile],
+        )
+        program.validate()
+        return program
+
+    def _execute_remote_command(self, command: dict[str, object]) -> None:
+        command_id = str(command.get("command_id", ""))
+        action = str(command.get("action", ""))
+        payload = command.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        response: dict[str, object]
+        try:
+            if action == "status":
+                response = self._remote_command_status()
+            elif action == "validate_recipe":
+                recipe = Recipe.from_dict(payload["recipe"])
+                recipe_payload = self._remote_recipe_payload(recipe)
+                self._remote_recipe_to_program(recipe_payload)
+                response = {
+                    "valid": True,
+                    "recipe": recipe_payload,
+                    "recipe_digest": recipe.digest,
+                }
+            elif action == "prepare_run":
+                recipe = Recipe.from_dict(payload["recipe"])
+                recipe_payload = self._remote_recipe_payload(recipe)
+                program = self._remote_recipe_to_program(recipe_payload)
+                run_id = secrets.token_hex(16)
+                self._remote_prepared_runs[run_id] = program
+                self._remote_recipe_data = recipe_payload
+                response = {
+                    "run_id": run_id,
+                    "recipe": recipe_payload,
+                    "recipe_digest": recipe.digest,
+                    "confirmation_token": secrets.token_urlsafe(24),
+                    "requires": ["recipe_digest", "confirmation_token", "operator_confirmed"],
+                }
+            elif action == "start":
+                run_id = str(payload.get("run_id", ""))
+                program = self._remote_prepared_runs.get(run_id)
+                if not run_id:
+                    station_recipe = self.__dict__.get("_remote_recipe_data")
+                    if not isinstance(station_recipe, dict):
+                        raise ValueError("Nenhuma receita configurada na estação.")
+                    expected_digest = str(payload.get("recipe_digest", ""))
+                    station_digest = Recipe.from_dict(station_recipe).digest
+                    if expected_digest and expected_digest != station_digest:
+                        raise ValueError(
+                            "A receita sincronizada mudou; atualize o app antes de iniciar."
+                        )
+                    program = self._remote_recipe_to_program(station_recipe)
+                    run_id = secrets.token_hex(16)
+                    self._remote_prepared_runs[run_id] = program
+                if program is None:
+                    raise ValueError("Ensaio remoto nao preparado ou expirado.")
+                if getattr(self, "_running", False):
+                    raise ValueError("Ja existe um ensaio em andamento.")
+                self._remote_next_run_id = run_id
+                self._apply_template(program)
+                self._start()
+                response = {
+                    "run_id": run_id,
+                    "state": "running",
+                    "recipe_digest": Recipe.from_dict(
+                        self._remote_recipe_data or {}
+                    ).digest,
+                }
+            elif action == "pause":
+                self._toggle_pause()
+                response = {"state": "paused" if self._paused else "running"}
+            elif action in {"cancel", "stop"}:
+                self._stop()
+                response = {"state": "cancelled"}
+            elif action == "resume":
+                if not getattr(self, "_paused", False):
+                    raise ValueError("Nao ha ensaio pausado.")
+                self._toggle_pause()
+                response = {"state": "running"}
+            else:
+                raise ValueError(f"Acao remota nao suportada pela estacao: {action}")
+        except (OSError, RuntimeError, TimeoutError, ValueError, KeyError, TypeError) as error:
+            response = {"ok": False, "error": str(error)}
+        self._complete_remote_command(command_id, response)
+
+    def _complete_remote_command(self, command_id: str, response: dict[str, object]) -> None:
+        if not command_id:
+            return
+
+        def worker() -> None:
+            try:
+                complete_station_command(
+                    self._remote_server_url,
+                    public_station_id=self._remote_station_id,
+                    authorization=self._remote_authorization,
+                    command_id=command_id,
+                    response=response,
+                    status=self._remote_command_status(),
+                )
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                return
+
+        threading.Thread(
+            target=worker,
+            name="m231-remote-command-result",
+            daemon=True,
+        ).start()
+
+    def _remote_presence_tick(self) -> None:
+        self._remote_presence_job = None
+        if not self._remote_presence_enabled or self._closing:
+            return
+        if self._remote_presence_thread is not None and self._remote_presence_thread.is_alive():
+            self._remote_presence_job = self.after(100, self._remote_presence_tick)
+            return
+        status = self._remote_presence_status()
+
+        def worker() -> None:
+            try:
+                result = send_station_heartbeat(
+                    self._remote_server_url,
+                    public_station_id=self._remote_station_id,
+                    authorization=self._remote_authorization,
+                    status=status,
+                    include_system_location=True,
+                )
+                self._remote_presence_results.put(("ok", result))
+            except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+                self._remote_presence_results.put(("error", error))
+
+        self._remote_presence_thread = threading.Thread(
+            target=worker,
+            name="m231-remote-heartbeat",
+            daemon=True,
+        )
+        self._remote_presence_thread.start()
+        self._remote_presence_job = self.after(50, self._poll_remote_presence)
+
+    def _poll_remote_presence(self) -> None:
+        if not self._remote_presence_enabled or self._closing:
+            return
+        try:
+            result, payload = self._remote_presence_results.get_nowait()
+        except queue.Empty:
+            if self._remote_presence_thread is not None and self._remote_presence_thread.is_alive():
+                self._remote_presence_job = self.after(100, self._poll_remote_presence)
+            else:
+                self._remote_presence_job = self.after(
+                    REMOTE_HEARTBEAT_INTERVAL_MS,
+                    self._remote_presence_tick,
+                )
+            return
+        self._remote_presence_thread = None
+        self._remote_presence_job = self.after(
+            REMOTE_HEARTBEAT_INTERVAL_MS,
+            self._remote_presence_tick,
+        )
+        if result == "error":
+            self._remote_presence_last_error = str(payload)
+
+    def _stop_remote_presence(self) -> None:
+        self._remote_presence_enabled = False
+        self._remote_command_enabled = False
+        job = self.__dict__.get("_remote_presence_job")
+        if job is not None:
+            self.after_cancel(job)
+            self._remote_presence_job = None
+        command_job = self.__dict__.get("_remote_command_job")
+        if command_job is not None:
+            self.after_cancel(command_job)
+            self._remote_command_job = None
+
+    def _display_pairing_qr(
+        self,
+        window: tk.Toplevel,
+        image_path: Path,
+        public_station_id: str,
+        result: dict[str, object],
+    ) -> None:
+        if not window.winfo_exists():
+            image_path.unlink(missing_ok=True)
+            return
+        try:
+            qr_source = tk.PhotoImage(file=str(image_path))
+            qr_image = qr_source.subsample(2, 2)
+        except (OSError, tk.TclError) as error:
+            self._show_pairing_error(window, image_path, str(error))
+            return
+        finally:
+            image_path.unlink(missing_ok=True)
+
+        for child in window.winfo_children():
+            child.destroy()
+        content = ttk.Frame(window, padding=9)
+        content.pack(fill="both", expand=True)
+        ttk.Label(
+            content,
+            text="Escaneie no app M231Pro",
+            font=("Segoe UI", 10, "bold"),
+        ).pack()
+        qr_label = ttk.Label(content, image=qr_image)
+        qr_label.image = qr_image
+        qr_label.pack(pady=5)
+        ttk.Label(content, text=f"Estação: {public_station_id}", font=("Segoe UI", 8)).pack()
+        ttk.Label(
+            content,
+            text="Código descartável: expira em 5 minutos e funciona somente uma vez.",
+            foreground="#555555",
+            font=("Segoe UI", 8),
+            justify="center",
+            wraplength=280,
+        ).pack(pady=(2, 0))
+        ttk.Button(
+            content,
+            text="Fechar",
+            command=lambda: self._close_pairing_window(window),
+        ).pack(pady=(7, 0))
+        center_window_on_screen(window)
+        expires_in_s = max(1, int(float(result.get("expires_in_s", 300))))
+        window.after(expires_in_s * 1000, lambda: self._expire_pairing_window(window))
+
+    def _show_pairing_error(
+        self,
+        window: tk.Toplevel,
+        image_path: Path,
+        detail: str,
+    ) -> None:
+        image_path.unlink(missing_ok=True)
+        if window.winfo_exists():
+            self._close_pairing_window(window)
+        messagebox.showerror(
+            "Vincular app",
+            f"Não foi possível gerar o QR Code.\n\n{detail}",
+            parent=self,
+        )
+
+    def _expire_pairing_window(self, window: tk.Toplevel) -> None:
+        if window.winfo_exists():
+            self._close_pairing_window(window)
+            messagebox.showinfo(
+                "Vincular app",
+                "O QR Code expirou. Clique em “Controle remoto” para gerar outro.",
+                parent=self,
+            )
+
+    def _close_pairing_window(self, window: tk.Toplevel) -> None:
+        if getattr(self, "_pairing_window", None) is window:
+            self._pairing_window = None
+        if window.winfo_exists():
+            window.destroy()
+
     def _show_test_settings(self) -> None:
         window = getattr(self, "_settings_window", None)
         if window is not None and window.winfo_exists():
@@ -1072,6 +1808,7 @@ class TestProLabApp(tk.Tk):
         )
         program.validate()
         self.program = program
+        self._sync_remote_recipe_from_program()
         return program
 
     def _steps_with_manual_speed(self, steps: list[TestStep]) -> list[TestStep]:
@@ -1113,16 +1850,24 @@ class TestProLabApp(tk.Tk):
 
         table = ttk.Frame(content)
         table.pack(fill="both", expand=True)
-        columns = ("order", "action", "target", "speed", "duration")
+        columns = ("order", "action", "target", "speed", "duration", "wait_after")
         self.tree = ttk.Treeview(table, columns=columns, show="headings", height=14)
         headings = {
             "order": "#",
             "action": "Ação",
             "target": "Posição-alvo (mm)",
             "speed": "Velocidade (mm/min)",
-            "duration": "Tempo (s)",
+            "duration": "Duração (s)",
+            "wait_after": "Espera após (s)",
         }
-        widths = {"order": 45, "action": 220, "target": 150, "speed": 170, "duration": 100}
+        widths = {
+            "order": 45,
+            "action": 190,
+            "target": 140,
+            "speed": 150,
+            "duration": 85,
+            "wait_after": 105,
+        }
         for column in columns:
             self.tree.heading(column, text=headings[column])
             self.tree.column(column, width=widths[column], anchor="center")
@@ -1151,6 +1896,7 @@ class TestProLabApp(tk.Tk):
             window.destroy()
 
     def _refresh_steps(self) -> None:
+        self._sync_remote_recipe_from_program()
         if hasattr(self, "steps_button_var"):
             self.steps_button_var.set(f"Etapas programadas ({len(self.program.steps)})")
         if self.tree is None or not self.tree.winfo_exists():
@@ -1172,7 +1918,14 @@ class TestProLabApp(tk.Tk):
             self.tree.insert(
                 "",
                 "end",
-                values=(index, ACTION_LABELS[step.action], target, speed, duration),
+                values=(
+                    index,
+                    ACTION_LABELS[step.action],
+                    target,
+                    speed,
+                    duration,
+                    f"{step.wait_after_s:g}",
+                ),
             )
 
     def _apply_template(self, program: TestProgram) -> None:
@@ -1300,6 +2053,13 @@ class TestProLabApp(tk.Tk):
         self._started_monotonic = time.monotonic()
         self._pause_started_monotonic = None
         self._current_run_started_at = datetime.now(timezone.utc).isoformat()
+        self._remote_run_id = self.__dict__.get("_remote_next_run_id", "") or secrets.token_hex(16)
+        self._remote_next_run_id = ""
+        self._remote_run_started_at = self._current_run_started_at
+        self._remote_run_finished_at = ""
+        self._remote_run_status = "running"
+        self._remote_run_samples = []
+        self._remote_run_last_sample_at = -1.0
         self._running = True
         self._paused = False
         self._schedule_chart_refresh()
@@ -1806,6 +2566,7 @@ class TestProLabApp(tk.Tk):
             self._return_direction = 0
         self._last_machine_position = telemetry.position_mm
         self._last_force_kn = telemetry.force_kn
+        self._last_machine_telemetry = telemetry
         self._remember_physical_checkpoint(self.machine.backend)
         self._update_live_chart_sample(telemetry)
         previous_force = self.__dict__.get("_previous_physical_force_kn")
@@ -1882,6 +2643,7 @@ class TestProLabApp(tk.Tk):
             self._paused = False
             self._sample_iter = None
             self._pending_sample = None
+            self._mark_remote_run_finished("faulted")
             self.stage_var.set("PARADA DE SEGURANÇA")
             self.status_var.set(f"Ensaio físico interrompido: {telemetry.alarm}")
             if self.samples:
@@ -1936,6 +2698,7 @@ class TestProLabApp(tk.Tk):
             if self._connection_poll_job is not None:
                 self.after_cancel(self._connection_poll_job)
                 self._connection_poll_job = None
+            self._stop_remote_presence()
             while True:
                 try:
                     attempt = self._connection_results.get_nowait()
@@ -1946,6 +2709,36 @@ class TestProLabApp(tk.Tk):
             self.machine.disconnect()
         finally:
             self.destroy()
+
+    def _terminate_old_processes(self) -> None:
+        """Remove instancias antigas do produto e encerra esta janela."""
+        if self._running:
+            messagebox.showwarning(
+                "Ensaio em andamento",
+                "Pare o ensaio antes de encerrar os processos do M231Pro.",
+                parent=self,
+            )
+            return
+        if not messagebox.askyesno(
+            "Encerrar processos",
+            "Isso encerrara outras instancias do M231Pro encontradas nesta maquina "
+            "e fechara esta janela. Deseja continuar?",
+            parent=self,
+        ):
+            return
+        try:
+            terminated = terminate_other_m231pro_processes()
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror(
+                "Falha ao encerrar processos",
+                f"Nao foi possivel concluir a limpeza dos processos:\n{error}",
+                parent=self,
+            )
+            return
+        self.status_var.set(
+            f"{len(terminated)} instancia(s) antiga(s) encerrada(s). Fechando..."
+        )
+        self.after(150, self._close_app)
 
     def _advance(self) -> None:
         if not self._running:
@@ -1962,6 +2755,7 @@ class TestProLabApp(tk.Tk):
         except StopIteration:
             self._running = False
             self.machine.complete()
+            self._mark_remote_run_finished("completed")
             self.stage_var.set("Ensaio concluído")
             self._draw_chart()
             run_id = self._persist_result("concluído")
@@ -2029,6 +2823,7 @@ class TestProLabApp(tk.Tk):
         if sample.action == "limite_seguranca":
             self._running = False
             self.machine.emergency_stop("Limite de carga excedido")
+            self._mark_remote_run_finished("faulted")
             self.stage_var.set("PARADA DE SEGURANÇA")
             self.status_var.set(
                 f"Ensaio interrompido: carga {format_force(sample.force_kn, force_unit)} "
@@ -2051,6 +2846,7 @@ class TestProLabApp(tk.Tk):
             # físico independente e não deve prolongar o relógio do ensaio.
             self._running = False
             self._pending_sample = None
+            self._mark_remote_run_finished("completed")
             self._draw_chart()
             run_id = self._persist_result("concluído")
             self.stage_var.set("Ensaio concluído · retornando à posição inicial")
@@ -2122,6 +2918,7 @@ class TestProLabApp(tk.Tk):
             self.stage_var.set("Parado")
             self.status_var.set("Execução parada pela operação.")
         if was_running and self.samples:
+            self._mark_remote_run_finished("cancelled")
             self._persist_result("interrompido")
         else:
             self._update_current_run_row()
@@ -2412,6 +3209,137 @@ class TestProLabApp(tk.Tk):
             self.status_var.set(status)
         return deleted_count > 0
 
+    def _save_run_report(self, run, parent: tk.Misc) -> bool:
+        path = filedialog.asksaveasfilename(
+            parent=parent,
+            title="Salvar relatório do ensaio",
+            initialfile=report_filename(run),
+            defaultextension=".pdf",
+            filetypes=[("Relatório PDF", "*.pdf")],
+        )
+        if not path:
+            return False
+        try:
+            generate_run_report_pdf(path, run)
+        except OSError as error:
+            messagebox.showerror(
+                "Salvar relatório",
+                f"Não foi possível salvar o relatório:\n{error}",
+                parent=parent,
+            )
+            return False
+        self.status_var.set(f"Relatório #{run.id} gerado: {Path(path).name}")
+        messagebox.showinfo(
+            "Relatório salvo",
+            f"O relatório do ensaio #{run.id} foi salvo com sucesso.",
+            parent=parent,
+        )
+        return True
+
+    def _print_run_report(self, run, parent: tk.Misc) -> bool:
+        """Salva o relatório em PDF e o envia para a impressora do Windows."""
+        path = filedialog.asksaveasfilename(
+            parent=parent,
+            title="Salvar PDF para imprimir",
+            initialfile=report_filename(run),
+            defaultextension=".pdf",
+            filetypes=[("Relatório PDF", "*.pdf")],
+        )
+        if not path:
+            return False
+        try:
+            generate_run_report_pdf(path, run)
+        except OSError as error:
+            messagebox.showerror(
+                "Salvar relatório",
+                f"Não foi possível salvar o relatório:\n{error}",
+                parent=parent,
+            )
+            return False
+
+        try:
+            os.startfile(path, "print")
+        except (AttributeError, OSError) as error:
+            self.status_var.set(f"Relatório #{run.id} salvo: {Path(path).name}")
+            messagebox.showerror(
+                "Imprimir relatÃ³rio",
+                f"O PDF foi salvo, mas não foi possível iniciar a impressão:\n{error}",
+                parent=parent,
+            )
+            return False
+
+        self.status_var.set(
+            f"Relatório #{run.id} salvo e enviado para impressão: {Path(path).name}"
+        )
+        messagebox.showinfo(
+            "Impressão iniciada",
+            f"O PDF do ensaio #{run.id} foi salvo e enviado para a impressora padrão.",
+            parent=parent,
+        )
+        return True
+
+    def _show_run_report_preview(self, run, parent: tk.Misc) -> None:
+        pages = report_preview_pages(run)
+        preview = tk.Toplevel(parent)
+        preview.title(f"Prévia do relatório PDF - ensaio #{run.id}")
+        preview.geometry("980x720")
+        preview.minsize(720, 520)
+        preview.transient(parent)
+        apply_application_icon(preview)
+
+        toolbar = ttk.Frame(preview, padding=(10, 8))
+        toolbar.pack(fill="x")
+        ttk.Label(
+            toolbar,
+            text=f"Relatório #{run.id} — {run.program.name}",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="left")
+
+        page_index = tk.IntVar(value=0)
+        page_label = tk.StringVar()
+        paper = tk.Canvas(preview, background="#555b61", highlightthickness=0)
+        paper.pack(fill="both", expand=True)
+
+        navigation = ttk.Frame(preview, padding=(10, 8))
+        navigation.pack(fill="x")
+        previous_button = ttk.Button(navigation, text="◀ Anterior")
+        previous_button.pack(side="left")
+        ttk.Label(navigation, textvariable=page_label).pack(side="left", padx=12)
+        next_button = ttk.Button(navigation, text="Próxima ▶")
+        next_button.pack(side="left")
+        ttk.Button(
+            navigation,
+            text="Salvar PDF...",
+            command=lambda: self._save_run_report(run, preview),
+        ).pack(side="right")
+        ttk.Button(
+            navigation,
+            text="Imprimir diretamente",
+            command=lambda: self._print_run_report(run, preview),
+        ).pack(side="right", padx=(0, 8))
+        ttk.Button(
+            navigation,
+            text="Fechar",
+            command=preview.destroy,
+        ).pack(side="right", padx=(0, 8))
+
+        def show_page(index: int) -> None:
+            index = max(0, min(index, len(pages) - 1))
+            page_index.set(index)
+            page_label.set(f"Página {index + 1} de {len(pages)}")
+            previous_button.configure(state="normal" if index else "disabled")
+            next_button.configure(
+                state="normal" if index < len(pages) - 1 else "disabled"
+            )
+            draw_report_preview_page(paper, pages[index])
+
+        previous_button.configure(command=lambda: show_page(page_index.get() - 1))
+        next_button.configure(command=lambda: show_page(page_index.get() + 1))
+        paper.bind("<Configure>", lambda _event: show_page(page_index.get()))
+        preview.bind("<Prior>", lambda _event: show_page(page_index.get() - 1))
+        preview.bind("<Next>", lambda _event: show_page(page_index.get() + 1))
+        preview.after_idle(lambda: show_page(0))
+
     def _show_history(self) -> None:
         window = tk.Toplevel(self)
         window.title("Histórico permanente e relatórios de ensaios")
@@ -2491,34 +3419,11 @@ class TestProLabApp(tk.Tk):
                 )
             return run
 
-        def generate_report() -> None:
+        def preview_report() -> None:
             run = selected_run()
             if run is None:
                 return
-            path = filedialog.asksaveasfilename(
-                parent=window,
-                title="Salvar relatório do ensaio",
-                initialfile=report_filename(run),
-                defaultextension=".pdf",
-                filetypes=[("Relatório PDF", "*.pdf")],
-            )
-            if not path:
-                return
-            try:
-                generate_run_report_pdf(path, run)
-            except OSError as error:
-                messagebox.showerror(
-                    "Gerar relatório",
-                    f"Não foi possível salvar o relatório:\n{error}",
-                    parent=window,
-                )
-                return
-            self.status_var.set(f"Relatório #{run.id} gerado: {Path(path).name}")
-            messagebox.showinfo(
-                "Relatório gerado",
-                f"O relatório do ensaio #{run.id} foi salvo com sucesso.",
-                parent=window,
-            )
+            self._show_run_report_preview(run, window)
 
         def export_historical_csv() -> None:
             run = selected_run()
@@ -2546,8 +3451,8 @@ class TestProLabApp(tk.Tk):
 
         ttk.Button(
             controls,
-            text="Gerar relatório PDF",
-            command=generate_report,
+            text="Visualizar relatório PDF",
+            command=preview_report,
         ).pack(side="right", padx=(6, 0))
         ttk.Button(
             controls,
@@ -2562,7 +3467,7 @@ class TestProLabApp(tk.Tk):
                 tree, window, permanent=True
             ),
         ).pack(side="right", padx=(0, 6))
-        tree.bind("<Double-1>", lambda _event: generate_report())
+        tree.bind("<Double-1>", lambda _event: preview_report())
 
     def _draw_chart(self) -> None:
         canvas = self.chart
@@ -2844,6 +3749,7 @@ class StepDialog(tk.Toplevel):
         self.target_var = tk.StringVar(value=f"{step.target_position_mm:g}")
         self.speed_var = tk.StringVar(value=f"{step.speed_mm_min:g}")
         self.duration_var = tk.StringVar(value=f"{step.duration_s:g}")
+        self.wait_after_var = tk.StringVar(value=f"{step.wait_after_s:g}")
 
         frame = ttk.Frame(self, padding=14)
         frame.pack(fill="both", expand=True)
@@ -2863,8 +3769,15 @@ class StepDialog(tk.Toplevel):
         ttk.Label(frame, text="Tempo de manutenção (s)").grid(row=5, column=0, columnspan=2, sticky="w")
         self.duration_entry = ttk.Entry(frame, textvariable=self.duration_var)
         self.duration_entry.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        ttk.Label(frame, text="Tempo de espera após a etapa (s)").grid(
+            row=7, column=0, columnspan=2, sticky="w"
+        )
+        self.wait_after_entry = ttk.Entry(frame, textvariable=self.wait_after_var)
+        self.wait_after_entry.grid(
+            row=8, column=0, columnspan=2, sticky="ew", pady=(0, 12)
+        )
         buttons = ttk.Frame(frame)
-        buttons.grid(row=7, column=0, columnspan=2, sticky="e")
+        buttons.grid(row=9, column=0, columnspan=2, sticky="e")
         ttk.Button(buttons, text="Cancelar", command=self.destroy).pack(side="left", padx=4)
         ttk.Button(buttons, text="Aplicar", command=self._accept).pack(side="left")
         self.bind("<Return>", lambda _event: self._accept())
@@ -2894,11 +3807,14 @@ class StepDialog(tk.Toplevel):
                 target_position_mm=float(self.target_var.get().replace(",", ".")) if action == "compressao" else 0.0,
                 speed_mm_min=float(self.speed_var.get().replace(",", ".")) if action in ("compressao", "tracao") else 0.0,
                 duration_s=float(self.duration_var.get().replace(",", ".")) if action == "manter" else 0.0,
+                wait_after_s=float(self.wait_after_var.get().replace(",", ".")),
             )
             if action == "manter" and self.result.duration_s <= 0:
                 raise ValueError("Informe um tempo maior que zero.")
             if action in ("compressao", "tracao") and self.result.speed_mm_min <= 0:
                 raise ValueError("Informe uma velocidade maior que zero.")
+            if self.result.wait_after_s < 0:
+                raise ValueError("O tempo de espera não pode ser negativo.")
         except (ValueError, KeyError) as error:
             messagebox.showerror("Valor inválido", str(error), parent=self)
             return

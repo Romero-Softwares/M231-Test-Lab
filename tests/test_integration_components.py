@@ -2,7 +2,11 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from m231pro.core.reporting import generate_run_report_pdf, report_filename
+from m231pro.core.reporting import (
+    generate_run_report_pdf,
+    report_filename,
+    report_preview_pages,
+)
 from m231pro.core.simulation import (
     Sample,
     compression_return_template,
@@ -153,6 +157,33 @@ class TestIntegrationComponents(unittest.TestCase):
         self.assertIn(b"/Count 2", content)
         self.assertTrue(content.endswith(b"%%EOF\n"))
         self.assertGreater(len(content), 3000)
+
+    def test_report_preview_uses_same_vector_pages_without_writing_a_file(self):
+        program = compression_return_template()
+        samples = [
+            Sample(float(index), 0.1 * index, float(index), float(index), 1, 1, "compressao", True)
+            for index in range(23)
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = ResultsRepository(root / "results.sqlite3")
+            run_id = repository.save_run(program, samples, "local", "concluído")
+            run = repository.get_run(run_id)
+
+            pages = report_preview_pages(run)
+
+            self.assertEqual([], list(root.glob("*.pdf")))
+
+        self.assertEqual(3, len(pages))
+        self.assertTrue(all(page.width > page.height for page in pages))
+        preview_texts = [
+            command.text
+            for page in pages
+            for command in page.commands
+            if command.kind == "text"
+        ]
+        self.assertIn(f"RELATÓRIO #{run_id}", preview_texts)
+        self.assertIn("Página 3 de 3", preview_texts)
 
     def test_compression_report_uses_displacement_curve_and_compression_fields(self):
         program = compression_return_template()

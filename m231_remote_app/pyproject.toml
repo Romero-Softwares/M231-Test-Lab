@@ -1,0 +1,71 @@
+[project]
+name = "m231pro-remote-app"
+version = "0.1.0"
+description = "Aplicativo Flet para controle remoto seguro do M231Pro"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "flet==1.1.4",
+    "flet-camera==1.1.4",
+    "flet-local-auth==1.1.4",
+    "flet-permission-handler==1.1.4",
+    "flet-secure-storage==1.1.4",
+    "flet-geolocator==1.1.4",
+    "numpy",
+    "opencv-python-headless==5.0.0.93",
+]
+
+[tool.flet]
+org = "com.merotec"
+product = "M231Pro Controle Remoto"
+company = "Merotec"
+copyright = "Copyright (C) 2026 Merotec"
+icon_background = "#0B1624"
+permissions = ["camera", "location", "biometric"]
+
+[tool.flet.splash]
+color = "#FFFFFF"
+dark_color = "#0B1624"
+
+[tool.flet.android.splash]
+color = "#FFFFFF"
+dark_color = "#0B1624"
+icon_background = "#0B1624"
+icon_dark_background = "#0B1624"
+icon_fit = "contain"
+
+[tool.flet.boot_screen]
+name = "flet"
+
+[tool.flet.boot_screen.flet]
+theme_mode = "light"
+bgcolor_light = "#FFFFFF"
+bgcolor_dark = "#0B1624"
+spinner_color_light = "#1464C0"
+spinner_color_dark = "#FFFFFF"
+spinner_size = 32
+text_color_light = "#0B1624"
+text_color_dark = "#FFFFFF"
+prepare_message = "Iniciando M231Pro..."
+startup_message = "Carregando controle remoto..."
+fade_out_duration = 250
+
+[tool.flet.app]
+path = "src"
+
+[tool.flet.android]
+target_sdk_version = 37
+extract_packages = ["cv2"]
+adaptive_icon_background = "#0B1624"
+
+[tool.flet.android.permission]
+"android.permission.CAMERA" = true
+"android.permission.INTERNET" = true
+"android.permission.ACCESS_FINE_LOCATION" = true
+"android.permission.ACCESS_COARSE_LOCATION" = true
+"android.permission.USE_BIOMETRIC" = true
+"android.permission.USE_FINGERPRINT" = true
+
+[tool.flet.android.manifest_application]
+allowBackup = false
+fullBackupContent = false

@@ -63,6 +63,7 @@ class TestStep:
     target_position_mm: float = 0.0
     speed_mm_min: float = 100.0
     duration_s: float = 0.0
+    wait_after_s: float = 0.0
 
     def validate(self, position_min_mm: float, position_max_mm: float) -> None:
         if self.action not in ACTIONS:
@@ -79,6 +80,8 @@ class TestStep:
             raise ValueError("A velocidade deve ser maior que zero.")
         if self.action == "manter" and self.duration_s <= 0:
             raise ValueError("O tempo de manutenção deve ser maior que zero.")
+        if self.wait_after_s < 0:
+            raise ValueError("O tempo de espera após a etapa não pode ser negativo.")
 
 
 @dataclass
@@ -300,6 +303,23 @@ class SimulationEngine:
                         yield sample
                         if sample.action == "limite_seguranca":
                             return
+                    if step.wait_after_s > 0:
+                        remaining = step.wait_after_s
+                        while remaining > 1e-9:
+                            dt = min(self.sample_period_s, remaining)
+                            elapsed += dt
+                            remaining -= dt
+                            sample = self._checked_sample(
+                                elapsed,
+                                position,
+                                cycle_index,
+                                step_index,
+                                "aguardar_etapa",
+                                acquired=remaining <= 1e-9,
+                            )
+                            yield sample
+                            if sample.action == "limite_seguranca":
+                                return
                     continue
 
                 if (
@@ -374,6 +394,24 @@ class SimulationEngine:
                     yield sample
                     if sample.action == "limite_seguranca":
                         return
+
+                if step.wait_after_s > 0:
+                    remaining = step.wait_after_s
+                    while remaining > 1e-9:
+                        dt = min(self.sample_period_s, remaining)
+                        elapsed += dt
+                        remaining -= dt
+                        sample = self._checked_sample(
+                            elapsed,
+                            position,
+                            cycle_index,
+                            step_index,
+                            "aguardar_etapa",
+                            acquired=remaining <= 1e-9,
+                        )
+                        yield sample
+                        if sample.action == "limite_seguranca":
+                            return
 
 
 def compression_return_template() -> TestProgram:

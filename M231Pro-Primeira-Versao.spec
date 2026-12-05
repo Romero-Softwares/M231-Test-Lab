@@ -11,7 +11,10 @@ a = Analysis(
         ('driver\\virtual_d2xx64.dll', 'driver'),
     ],
     datas=[('assets\\m231pro-icon.ico', 'assets')],
-    hiddenimports=[],
+    hiddenimports=[
+        'winrt.windows.devices.geolocation',
+        'winrt.windows.foundation',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

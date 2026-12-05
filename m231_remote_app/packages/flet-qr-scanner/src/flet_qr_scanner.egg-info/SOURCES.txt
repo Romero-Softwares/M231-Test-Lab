@@ -1,0 +1,14 @@
+README.md
+pyproject.toml
+src/flet_qr_scanner/__init__.py
+src/flet_qr_scanner/flet_qr_scanner.py
+src/flet_qr_scanner.egg-info/PKG-INFO
+src/flet_qr_scanner.egg-info/SOURCES.txt
+src/flet_qr_scanner.egg-info/dependency_links.txt
+src/flet_qr_scanner.egg-info/requires.txt
+src/flet_qr_scanner.egg-info/top_level.txt
+src/flutter/flet_qr_scanner/flet-extension.toml
+src/flutter/flet_qr_scanner/pubspec.yaml
+src/flutter/flet_qr_scanner/lib/flet_qr_scanner.dart
+src/flutter/flet_qr_scanner/lib/src/extension.dart
+src/flutter/flet_qr_scanner/lib/src/flet_qr_scanner.dart

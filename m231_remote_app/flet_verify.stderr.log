@@ -1,0 +1,12 @@
+INFO:flet:Assets path configured: C:\Users\Merotec\Desktop\TODOS-PROJETOS\M231Pro\m231_remote_app\src\assets
+INFO:flet:Starting up TCP server on localhost:55751
+INFO:flet:Flet app has started...
+INFO:flet_desktop:Starting Flet View app...
+INFO:flet_desktop:Flet client found in cache: C:\Users\Merotec\.flet\client\flet-desktop-full-1.1.4
+INFO:flet:App session started
+C:\Users\Merotec\Desktop\TODOS-PROJETOS\M231Pro\m231_remote_app\src\main.py:1279: DeprecationWarning: TextField.border_radius property is deprecated since version 1.0.0 and will be removed in version 1.3.0. Use border=OutlineInputBorder(border_radius=...) instead.
+  page.add(ft.SafeArea(content=safe_content, minimum_padding=0, expand=True))
+C:\Users\Merotec\Desktop\TODOS-PROJETOS\M231Pro\m231_remote_app\src\main.py:1279: DeprecationWarning: TextField.border_color property is deprecated since version 1.0.0 and will be removed in version 1.3.0. Use border=OutlineInputBorder(side=BorderSide(color=...)) instead.
+  page.add(ft.SafeArea(content=safe_content, minimum_padding=0, expand=True))
+C:\Users\Merotec\Desktop\TODOS-PROJETOS\M231Pro\m231_remote_app\src\main.py:1279: DeprecationWarning: TextField.focused_border_color property is deprecated since version 1.0.0 and will be removed in version 1.3.0. Use border={ControlState.FOCUSED: OutlineInputBorder(...)} instead.
+  page.add(ft.SafeArea(content=safe_content, minimum_padding=0, expand=True))

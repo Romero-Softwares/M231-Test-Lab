@@ -3,6 +3,7 @@
 import tempfile
 import inspect
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -18,11 +19,17 @@ from m231pro.ui.app import (
     format_stage_status,
     machine_connection_presentation,
     maximize_main_window,
+    center_window_on_screen,
     remaining_delay_ms,
     spaced_chart_marks,
     write_results_csv,
 )
-from m231pro.core.simulation import Sample, TestStep, compression_return_template
+from m231pro.core.simulation import (
+    Sample,
+    TestStep,
+    compression_return_template,
+    traction_pin_template,
+)
 from m231pro.hardware.backend import MachineState
 from m231pro.hardware.backend import MachineTelemetry
 from m231pro.hardware.ftdi import FtdiDevice, FtdiProbeResult
@@ -43,6 +50,52 @@ class TestAppTiming(unittest.TestCase):
         self.assertEqual("30 s", format_duration_display(1 / 120))
         self.assertEqual("1 h", format_duration_display(1.0))
 
+    def test_traction_program_is_serialized_for_station_sync(self):
+        recipe = TestProLabApp._program_to_remote_recipe(traction_pin_template())
+
+        self.assertIsNotNone(recipe)
+        self.assertEqual(
+            {
+                "action": "move",
+                "target_position_mm": 1.0,
+                "speed_mm_min": 1.0,
+                "duration_s": None,
+                "wait_after_s": 0.0,
+                "tolerance_mm": 0.1,
+                "max_duration_s": 120.0,
+                "force_limit_kn": None,
+            },
+            recipe["steps"][0],
+        )
+
+    def test_legacy_zero_speed_return_is_serialized_for_station_sync(self):
+        program = compression_return_template()
+        program.steps[-1].speed_mm_min = 0.0
+
+        recipe = TestProLabApp._program_to_remote_recipe(program)
+
+        self.assertIsNotNone(recipe)
+        self.assertEqual("return", recipe["steps"][-1]["action"])
+        self.assertEqual(100.0, recipe["steps"][-1]["speed_mm_min"])
+
+    def test_remote_recipe_preserves_configured_waits(self):
+        program = compression_return_template()
+        program.steps[0].wait_after_s = 7.0
+        program.wait_before_decompression_s = 7.0
+        program.target_force_kn = 3.5
+        program.load_profile = [
+            {"time_s": 0.0, "force_kn": 1.0},
+            {"time_s": 2.0, "force_kn": 3.5},
+        ]
+
+        recipe = TestProLabApp._program_to_remote_recipe(program)
+
+        self.assertIsNotNone(recipe)
+        self.assertEqual(7.0, recipe["steps"][0]["wait_after_s"])
+        self.assertEqual(7.0, recipe["wait_before_decompression_s"])
+        self.assertEqual(3.5, recipe["target_force_kn"])
+        self.assertEqual(program.load_profile, recipe["load_profile"])
+
     def test_elapsed_time_uses_progressive_units(self):
         self.assertEqual("12,35 s", format_elapsed_display(12.345))
         self.assertEqual("1 min 05 s", format_elapsed_display(65))
@@ -57,6 +110,96 @@ class TestAppTiming(unittest.TestCase):
             "Online",
             TestProLabApp._display_run_mode("Controlador M231 FTDI nativo (USB)"),
         )
+
+    def test_print_report_saves_pdf_before_sending_it_to_windows_printer(self):
+        class Status:
+            def __init__(self):
+                self.value = ""
+
+            def set(self, value):
+                self.value = value
+
+        app = TestProLabApp.__new__(TestProLabApp)
+        app.status_var = Status()
+        run = SimpleNamespace(
+            id=17,
+            program=SimpleNamespace(name="Ensaio de teste"),
+        )
+        path = str(Path(tempfile.gettempdir()) / "relatorio-0017.pdf")
+
+        with (
+            patch("m231pro.ui.app.filedialog.asksaveasfilename", return_value=path),
+            patch("m231pro.ui.app.generate_run_report_pdf") as generate_report,
+            patch("m231pro.ui.app.os.startfile") as startfile,
+            patch("m231pro.ui.app.messagebox.showinfo") as showinfo,
+        ):
+            result = app._print_run_report(run, parent=None)
+
+        self.assertTrue(result)
+        generate_report.assert_called_once_with(path, run)
+        startfile.assert_called_once_with(path, "print")
+        showinfo.assert_called_once()
+        self.assertIn("enviado para impressão", app.status_var.value)
+
+    def test_remote_presence_publishes_live_machine_telemetry(self):
+        app = TestProLabApp.__new__(TestProLabApp)
+        app._last_machine_state = MachineState.RUNNING
+        app._running = False
+        app._paused = False
+        app._last_machine_telemetry = MachineTelemetry(
+            timestamp=123.0,
+            force_kn=1.25,
+            position_mm=18.5,
+            displacement_mm=18.5,
+            elapsed_s=42.5,
+            state=MachineState.RUNNING,
+            hardware_connected=True,
+        )
+        app._remote_recipe_data = None
+
+        status = app._remote_presence_status()
+
+        self.assertEqual(
+            {
+                "timestamp": 123.0,
+                "force_kn": 1.25,
+                "position_mm": 18.5,
+                "displacement_mm": 18.5,
+                "elapsed_s": 42.5,
+            },
+            status["telemetry"],
+        )
+
+    def test_remote_presence_publishes_completed_run_history(self):
+        app = TestProLabApp.__new__(TestProLabApp)
+        app._last_machine_state = MachineState.IDLE
+        app._running = False
+        app._paused = False
+        app._last_machine_telemetry = MachineTelemetry(
+            timestamp=123.0,
+            force_kn=0.0,
+            position_mm=0.0,
+            displacement_mm=0.0,
+            elapsed_s=4.0,
+            state=MachineState.IDLE,
+            hardware_connected=True,
+        )
+        app._remote_run_id = "run-01"
+        app._remote_run_started_at = "2026-12-05T15:00:00+00:00"
+        app._remote_run_finished_at = "2026-12-05T15:00:04+00:00"
+        app._remote_run_status = "completed"
+        app._remote_run_samples = [
+            {"time_s": 0.0, "position_mm": 0.0, "force_kn": 0.0, "displacement_mm": 0.0},
+            {"time_s": 4.0, "position_mm": 25.0, "force_kn": 1.2, "displacement_mm": 25.0},
+        ]
+        app._remote_recipe_data = None
+
+        run = app._remote_presence_status()["run"]
+
+        self.assertEqual("run-01", run["id"])
+        self.assertEqual("completed", run["state"])
+        self.assertEqual("2026-12-05T15:00:04+00:00", run["finished_at"])
+        self.assertEqual(2, len(run["samples"]))
 
     def test_session_delete_stops_current_run_without_deleting_saved_runs(self):
         class Variable:
@@ -490,6 +633,36 @@ class TestAppTiming(unittest.TestCase):
         maximize_main_window(window)
 
         self.assertEqual("zoomed", window.requested_state)
+
+    def test_window_is_centered_on_screen_using_requested_size(self):
+        class Window:
+            def __init__(self):
+                self.requested_geometry = None
+                self.updated = False
+
+            def update_idletasks(self):
+                self.updated = True
+
+            def winfo_reqwidth(self):
+                return 300
+
+            def winfo_reqheight(self):
+                return 200
+
+            def winfo_screenwidth(self):
+                return 1920
+
+            def winfo_screenheight(self):
+                return 1080
+
+            def geometry(self, requested_geometry):
+                self.requested_geometry = requested_geometry
+
+        window = Window()
+        center_window_on_screen(window)
+
+        self.assertTrue(window.updated)
+        self.assertEqual("300x200+810+440", window.requested_geometry)
 
     def test_offline_machine_keeps_local_system_available(self):
         label, detail = machine_connection_presentation(

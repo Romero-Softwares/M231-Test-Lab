@@ -1,0 +1,7 @@
+flet==1.1.4
+flet-camera==1.1.4
+flet-permission-handler==1.1.4
+flet-secure-storage==1.1.4
+flet-geolocator==1.1.4
+numpy
+opencv-python-headless==5.0.0.93
