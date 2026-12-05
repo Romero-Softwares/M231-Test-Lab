@@ -23,6 +23,13 @@ release_manifest.py
 private_files_endpoint.py
 ```
 
+Importante: copie tambem a pasta `remote_control/` inteira para a mesma raiz
+de importacao onde ficam `routes.py` e `remote_control_endpoint.py`. Durante o
+boot, `remote_control_endpoint.py` importa `remote_control.location`; sem esse
+pacote o processo falha antes de carregar as rotas. A pasta deve permanecer
+tanto neste repositorio quanto no servidor remoto, com seus arquivos Python e
+`__init__.py` preservados.
+
 O vinculo por QR Code nao exige segredo nem variavel de ambiente. Ao ler o QR,
 o app recebe a URL da API, a estacao e o codigo descartavel; o servidor devolve
 um token vinculado a essa estacao e guarda somente o hash no SQLite.
