@@ -141,8 +141,10 @@ class TestProgram:
                 point_force = float(point["force_kn"])
                 if point_time < 0 or point_time <= previous_time:
                     raise ValueError("Os tempos do perfil de carga devem ser crescentes.")
-                if point_force < 0 or point_force > self.force_limit_kn:
-                    raise ValueError("O perfil de carga excede o limite de seguranca.")
+                if point_force < 0 or point_force > self.target_force_kn:
+                    raise ValueError(
+                        "O perfil de carga nao pode exceder a carga-alvo."
+                    )
                 previous_time = point_time
         if not self.steps:
             raise ValueError("Adicione pelo menos uma etapa ao ensaio.")
@@ -499,6 +501,13 @@ class TractionEngine:
                 return left["force_kn"] + fraction * (right["force_kn"] - left["force_kn"])
         return profile[-1]["force_kn"]
 
+    def _cap_target_force(self, force: float) -> float:
+        """Mantem a carga simulada dentro da carga-alvo configurada."""
+        target = self.program.target_force_kn
+        if abs(force) <= target:
+            return force
+        return target if force >= 0 else -target
+
     def samples(self) -> Iterator[Sample]:
         duration_s = self.program.duration_h * 3600.0
         elapsed = self.start_elapsed_s
@@ -517,6 +526,7 @@ class TractionEngine:
             float(self.force_provider(0.0, 0.0, elapsed))
             if self.force_provider is not None else self._profile_force(elapsed)
         )
+        force = self._cap_target_force(force)
         displacement = force / self.program.traction_stiffness_kn_mm
         if resumed_return and self.start_position_mm is not None:
             position = self.start_position_mm
@@ -526,6 +536,7 @@ class TractionEngine:
                 float(self.force_provider(0.0, 0.0, elapsed))
                 if self.force_provider is not None else self._profile_force(elapsed)
             )
+            force = self._cap_target_force(force)
             displacement = force / self.program.traction_stiffness_kn_mm
             if abs(force) > self.program.force_limit_kn:
                 self.stopped_by_safety = True

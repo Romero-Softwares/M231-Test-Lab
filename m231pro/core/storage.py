@@ -21,9 +21,11 @@ class StoredRun:
         status: str,
         program: TestProgram,
         samples: list[Sample],
+        ended_at: str = "",
     ) -> None:
         self.id = run_id
         self.started_at = started_at
+        self.ended_at = ended_at
         self.mode = mode
         self.status = status
         self.program = program
@@ -57,6 +59,7 @@ class ResultsRepository:
                 CREATE TABLE IF NOT EXISTS runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     started_at TEXT NOT NULL,
+                    ended_at TEXT,
                     program_name TEXT NOT NULL,
                     mode TEXT NOT NULL,
                     status TEXT NOT NULL,
@@ -89,6 +92,12 @@ class ResultsRepository:
                 );
                 """
             )
+            run_columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(runs)")
+            }
+            if "ended_at" not in run_columns:
+                connection.execute("ALTER TABLE runs ADD COLUMN ended_at TEXT")
             columns = {
                 str(row[1])
                 for row in connection.execute("PRAGMA table_info(active_run)")
@@ -106,16 +115,21 @@ class ResultsRepository:
         samples: list[Sample],
         mode: str,
         status: str,
+        started_at: str | None = None,
+        ended_at: str | None = None,
     ) -> int:
+        started_at = started_at or datetime.now(timezone.utc).isoformat()
+        ended_at = ended_at or datetime.now(timezone.utc).isoformat()
         with self._connection() as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO runs
-                    (started_at, program_name, mode, status, program_json, sample_count)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (started_at, ended_at, program_name, mode, status, program_json, sample_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    datetime.now(timezone.utc).isoformat(),
+                    started_at,
+                    ended_at,
                     program.name,
                     mode,
                     status,
@@ -254,7 +268,7 @@ class ResultsRepository:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 """
-                SELECT id, started_at, program_name, mode, status, sample_count
+                SELECT id, started_at, ended_at, program_name, mode, status, sample_count
                 FROM runs ORDER BY id DESC LIMIT ?
                 """,
                 (limit,),
@@ -283,7 +297,7 @@ class ResultsRepository:
             connection.row_factory = sqlite3.Row
             run = connection.execute(
                 """
-                SELECT id, started_at, mode, status, program_json
+                SELECT id, started_at, ended_at, mode, status, program_json
                 FROM runs WHERE id = ?
                 """,
                 (run_id,),
@@ -347,4 +361,5 @@ class ResultsRepository:
             status=str(run["status"]),
             program=program,
             samples=samples,
+            ended_at=str(run["ended_at"] or ""),
         )

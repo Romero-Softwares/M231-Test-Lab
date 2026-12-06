@@ -2,6 +2,7 @@
 
 import tempfile
 import inspect
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -12,10 +13,12 @@ from m231pro.ui.app import (
     TestProLabApp,
     acquired_samples,
     chart_position_marks,
+    current_machine_connection_presentation,
     format_chart_force,
     format_csv_number,
     format_duration_display,
     format_elapsed_display,
+    format_local_datetime,
     format_stage_status,
     machine_connection_presentation,
     maximize_main_window,
@@ -36,6 +39,23 @@ from m231pro.hardware.ftdi import FtdiDevice, FtdiProbeResult
 
 
 class TestAppTiming(unittest.TestCase):
+    def test_persisted_utc_datetime_is_displayed_in_local_timezone(self):
+        value = "2026-12-06T17:16:24+00:00"
+        expected = datetime.fromisoformat(value).astimezone().strftime(
+            "%d/%m/%Y %H:%M:%S"
+        )
+
+        self.assertEqual(expected, format_local_datetime(value))
+
+    def test_naive_datetime_is_treated_as_utc_for_display(self):
+        value = "2026-12-06T17:16:24"
+        expected = datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
+
+        self.assertEqual(
+            expected.astimezone().strftime("%d/%m/%Y %H:%M:%S"),
+            format_local_datetime(value),
+        )
+
     def test_stage_status_does_not_show_initial_sample_as_stage_zero(self):
         self.assertEqual(
             "Ciclo 1/1 · Início",
@@ -111,7 +131,7 @@ class TestAppTiming(unittest.TestCase):
             TestProLabApp._display_run_mode("Controlador M231 FTDI nativo (USB)"),
         )
 
-    def test_print_report_saves_pdf_before_sending_it_to_windows_printer(self):
+    def test_print_report_sends_temporary_pdf_without_save_dialog(self):
         class Status:
             def __init__(self):
                 self.value = ""
@@ -125,10 +145,11 @@ class TestAppTiming(unittest.TestCase):
             id=17,
             program=SimpleNamespace(name="Ensaio de teste"),
         )
-        path = str(Path(tempfile.gettempdir()) / "relatorio-0017.pdf")
+        path = str(Path(tempfile.gettempdir()) / "m231pro-print-17.pdf")
 
         with (
-            patch("m231pro.ui.app.filedialog.asksaveasfilename", return_value=path),
+            patch("m231pro.ui.app.tempfile.mkstemp", return_value=(123, path)),
+            patch("m231pro.ui.app.os.close"),
             patch("m231pro.ui.app.generate_run_report_pdf") as generate_report,
             patch("m231pro.ui.app.os.startfile") as startfile,
             patch("m231pro.ui.app.messagebox.showinfo") as showinfo,
@@ -140,6 +161,30 @@ class TestAppTiming(unittest.TestCase):
         startfile.assert_called_once_with(path, "print")
         showinfo.assert_called_once()
         self.assertIn("enviado para impressão", app.status_var.value)
+
+    def test_print_report_removes_temporary_pdf_when_printing_fails(self):
+        class Status:
+            def set(self, value):
+                self.value = value
+
+        app = TestProLabApp.__new__(TestProLabApp)
+        app.status_var = Status()
+        run = SimpleNamespace(id=17, program=SimpleNamespace(name="Ensaio de teste"))
+        path = str(Path(tempfile.gettempdir()) / "m231pro-print-17.pdf")
+
+        with (
+            patch("m231pro.ui.app.tempfile.mkstemp", return_value=(123, path)),
+            patch("m231pro.ui.app.os.close"),
+            patch("m231pro.ui.app.generate_run_report_pdf"),
+            patch("m231pro.ui.app.os.startfile", side_effect=OSError("sem impressora")),
+            patch("m231pro.ui.app.TestProLabApp._remove_temporary_report") as remove,
+            patch("m231pro.ui.app.messagebox.showerror") as showerror,
+        ):
+            result = app._print_run_report(run, parent=None)
+
+        self.assertFalse(result)
+        remove.assert_called_once_with(path)
+        showerror.assert_called_once()
 
     def test_remote_presence_publishes_live_machine_telemetry(self):
         app = TestProLabApp.__new__(TestProLabApp)
@@ -329,8 +374,18 @@ class TestAppTiming(unittest.TestCase):
             def __init__(self):
                 self.saved = []
 
-            def save_run(self, program, samples, mode, status):
-                self.saved.append((program, samples, mode, status))
+            def save_run(
+                self,
+                program,
+                samples,
+                mode,
+                status,
+                started_at=None,
+                ended_at=None,
+            ):
+                self.saved.append(
+                    (program, samples, mode, status, started_at, ended_at)
+                )
                 return 42
 
         app = TestProLabApp.__new__(TestProLabApp)
@@ -682,6 +737,18 @@ class TestAppTiming(unittest.TestCase):
         self.assertEqual("Conexão OK", label)
         self.assertEqual("Conexão OK", detail)
 
+    def test_language_refresh_keeps_connected_machine_presentation(self):
+        machine = type(
+            "Machine",
+            (),
+            {"backend": type("PhysicalBackend", (), {"is_physical": True})()},
+        )()
+
+        label, detail = current_machine_connection_presentation(machine)
+
+        self.assertEqual(label, detail)
+        self.assertNotIn("OFFLINE", label)
+
     def test_local_run_does_not_require_a_hardware_connection(self):
         class Variable:
             def __init__(self):
@@ -706,6 +773,55 @@ class TestAppTiming(unittest.TestCase):
         self.assertTrue(app._running)
         self.assertIsNotNone(app._engine)
         self.assertIn("sensor", app.status_var.value.lower())
+
+    def test_offline_traction_does_not_start_continuous_motor_motion(self):
+        class Variable:
+            def __init__(self):
+                self.value = ""
+
+            def set(self, value):
+                self.value = value
+
+        class Button:
+            def configure(self, **_kwargs):
+                pass
+
+        class LocalBackend:
+            is_physical = False
+
+        class Machine:
+            def __init__(self):
+                self.backend = LocalBackend()
+                self.begin_speeds = []
+
+            @property
+            def mode_name(self):
+                return "Local / maquina offline"
+
+            def configure_limits(self, _minimum, _maximum):
+                pass
+
+            def configure_safety(self, _limit):
+                pass
+
+            def configure_target_force(self, _target):
+                pass
+
+            def begin_test(self, speed):
+                self.begin_speeds.append(speed)
+
+        program = traction_pin_template()
+        machine = Machine()
+        app = TestProLabApp.__new__(TestProLabApp)
+        app._collect_program = lambda: program
+        app._advance = lambda: None
+        app.pause_button = Button()
+        app.status_var = Variable()
+
+        with patch("m231pro.ui.app.MachineController", return_value=machine):
+            app._start()
+
+        self.assertEqual([None], machine.begin_speeds)
 
     def test_return_button_uses_initial_position_and_manual_speed(self):
         class Variable:

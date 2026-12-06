@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
 import re
@@ -10,10 +10,11 @@ import unicodedata
 
 from m231pro.core.simulation import Sample, force_from_kn
 from m231pro.core.storage import StoredRun
+from m231pro.i18n import tr
 
 
-PAGE_WIDTH = 806.0
-PAGE_HEIGHT = 595.0
+PAGE_WIDTH = 595.0
+PAGE_HEIGHT = 842.0
 MARGIN = 36.0
 ROWS_PER_PAGE = 22
 
@@ -49,6 +50,7 @@ class ReportDrawCommand:
     size: float = 0.0
     bold: bool = False
     align: str = "left"
+    preview_width: float | None = None
 
 
 @dataclass(frozen=True)
@@ -100,8 +102,21 @@ def _display_mode(mode: object) -> str:
     """Exibe somente a disponibilidade usada no relatório."""
     normalized_mode = _clean_text(mode).casefold()
     if "local" in normalized_mode or "offline" in normalized_mode:
-        return "Offline"
-    return "Online"
+        return tr("Offline")
+    return tr("Online")
+
+
+def _display_status(status: object) -> str:
+    normalized_status = _clean_text(status).casefold()
+    status_labels = {
+        "concluido": "Concluído",
+        "concluído": "Concluído",
+        "interrompido": "Interrompido",
+        "em execucao": "Em execução",
+        "em execução": "Em execução",
+        "parado": "Parado",
+    }
+    return tr(status_labels.get(normalized_status, _clean_text(status)))
 
 
 def _report_profile(specimen_type: str) -> _ReportProfile:
@@ -142,8 +157,11 @@ def generate_run_report_pdf(path: str | Path, run: StoredRun) -> None:
     document.write(
         path,
         pages,
-        title=f"Relatório do ensaio #{run.id} - {_clean_text(run.program.name)}",
-        subject="Relatório de ensaio M231",
+        title=tr("Relatório do ensaio #{run_id} - {name}").format(
+            run_id=run.id,
+            name=_clean_text(run.program.name),
+        ),
+        subject=tr("Relatório de ensaio M231"),
     )
 
 
@@ -177,27 +195,37 @@ def _configuration_lines(run: StoredRun, profile: _ReportProfile) -> list[str]:
         .replace("configuravel", "configurável")
     )
     common = [
-        f"Tipo de ensaio: {profile.title}",
-        f"Norma/procedimento: {standard}",
-        f"Limite de segurança: {_force(program.force_limit_kn, unit)}",
+        f"{tr('Tipo de ensaio')}: {tr(profile.title)}",
+        f"{tr('Norma/procedimento')}: {tr(standard)}",
+        f"{tr('Limite de segurança')}: {_force(program.force_limit_kn, unit)}",
     ]
     if profile.use_time_axis:
         return common + [
-            f"Carga-alvo: {_force(program.target_force_kn, unit)}",
-            f"Duração: {format_duration_display(program.duration_h)}",
-            f"Aquisição temporal: a cada {_number(program.acquisition_interval_s)} s",
-            f"Rigidez equivalente: {_number(program.traction_stiffness_kn_mm)} kN/mm",
-            f"Retorno automático: {'Sim' if program.auto_return_traction else 'Não'}",
-            f"Velocidade de tração: {_number(_traction_speed(program))} mm/min",
+            f"{tr('Carga-alvo')}: {_force(program.target_force_kn, unit)}",
+            f"{tr('Duração')}: {format_duration_display(program.duration_h)}",
+            f"{tr('Aquisição temporal')}: {tr('a cada')} {_number(program.acquisition_interval_s)} s",
+            f"{tr('Rigidez equivalente')}: {_number(program.traction_stiffness_kn_mm)} kN/mm",
+            f"{tr('Retorno automático')}: {tr('Sim') if program.auto_return_traction else tr('Não')}",
+            f"{tr('Velocidade de tração')}: {_number(_traction_speed(program))} mm/min",
         ]
     return common + [
-        f"Posição inicial: {_number(program.initial_position_mm)} mm",
-        f"Curso permitido: {_number(program.position_min_mm)} a {_number(program.position_max_mm)} mm",
-        f"Ciclos: {program.cycles}",
-        f"Aquisição: a cada {_number(program.acquisition_interval_mm)} mm",
-        f"Espera antes do retorno: {_number(program.wait_before_decompression_s)} s",
-        f"Modo: {_display_mode(run.mode)}",
+        f"{tr('Posição inicial')}: {_number(program.initial_position_mm)} mm",
+        f"{tr('Curso permitido')}: {_number(program.position_min_mm)} a {_number(program.position_max_mm)} mm",
+        f"{tr('Ciclos')}: {program.cycles}",
+        f"{tr('Aquisição')}: {tr('a cada')} {_number(program.acquisition_interval_mm)} mm",
+        f"{tr('Espera antes do retorno')}: {_number(program.wait_before_decompression_s)} s",
     ]
+
+
+def _configuration_pairs(lines: list[str]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for line in lines:
+        label, separator, value = line.partition(":")
+        if separator:
+            pairs.append((label.strip(), value.strip()))
+        else:
+            pairs.append((line.strip(), ""))
+    return pairs
 
 
 def _traction_speed(program: object) -> float:
@@ -213,48 +241,135 @@ def _summary_canvas(run: StoredRun, samples: list[Sample]) -> "_PdfCanvas":
     program = run.program
     profile = _report_profile(program.specimen_type)
     unit = program.force_unit
-    _header(canvas, run, f"Resumo do ensaio - {profile.title}")
+    _header(canvas, run, f"{tr('Resumo do ensaio')} - {tr(profile.title)}")
 
-    canvas.fill_rect(MARGIN, 449, PAGE_WIDTH - 2 * MARGIN, 56, (0.94, 0.96, 0.98))
+    canvas.fill_rect(MARGIN, 650, PAGE_WIDTH - 2 * MARGIN, 100, (0.94, 0.96, 0.98))
     summary = [
-        ("Estado", _clean_text(run.status)),
-        ("Modo", _display_mode(run.mode)),
-        ("Aquisições", str(len(samples))),
-        ("Duração", _number(max((item.time_s for item in samples), default=0.0)) + " s"),
-        ("Carga máxima", _force(max((abs(item.force_kn) for item in samples), default=0.0), unit)),
-        ("Desloc. máximo", _number(max((abs(item.displacement_mm) for item in samples), default=0.0)) + " mm"),
+        (tr("Estado"), _display_status(run.status)),
+        (tr("Aquisições"), str(len(samples))),
+        (tr("Duração"), _number(max((item.time_s for item in samples), default=0.0)) + " s"),
+        (tr("Início do teste"), _format_date(run.started_at)),
+        (tr("Fim do teste"), _format_date(_run_ended_at(run, samples))),
+        (tr("Carga máxima"), _force(max((abs(item.force_kn) for item in samples), default=0.0), unit)),
+        (tr("Desloc. máximo"), _number(max((abs(item.displacement_mm) for item in samples), default=0.0)) + " mm"),
     ]
-    column_width = (PAGE_WIDTH - 2 * MARGIN) / len(summary)
+    column_count = 4
+    column_width = (PAGE_WIDTH - 2 * MARGIN) / column_count
     for index, (label, value) in enumerate(summary):
-        x = MARGIN + index * column_width + 8
-        canvas.text(x, 484, label, 7.5, color=(0.35, 0.39, 0.43))
+        row = index // column_count
+        column = index % column_count
+        x = MARGIN + column * column_width + 8
+        label_y = 731 - row * 43
+        value_y = 709 - row * 43
+        canvas.text(x, label_y, label, 7.5, color=(0.35, 0.39, 0.43))
         canvas.text(
             x,
-            465,
-            _fit_text(value, column_width - 16, 10),
-            10,
+            value_y,
+            _fit_text(value, column_width - 16, 9),
+            9,
             bold=True,
             color=(0.08, 0.18, 0.28),
         )
 
-    canvas.text(MARGIN, 428, "Configuração do ensaio", 11, bold=True, color=(0.08, 0.31, 0.50))
-    for index, value in enumerate(_configuration_lines(run, profile)):
-        x = MARGIN + (index % 3) * 257
-        y = 407 - (index // 3) * 20
-        for line_index, line in enumerate(_wrap_text(value, 50, max_lines=2)):
+    canvas.text(MARGIN, 626, tr("Configuração do ensaio"), 11, bold=True, color=(0.08, 0.31, 0.50))
+    configuration = _configuration_pairs(_configuration_lines(run, profile))
+    if len(configuration) % 2:
+        configuration.append(("", ""))
+    table_top = 610.0
+    row_height = 22.0
+    table_width = PAGE_WIDTH - 2 * MARGIN
+    pair_width = table_width / 2
+    label_width = 112.0
+    value_width = pair_width - label_width
+    row_count = (len(configuration) + 1) // 2
+    table_height = (row_count + 1) * row_height
+
+    canvas.fill_rect(MARGIN, table_top - row_height, table_width, row_height, (0.08, 0.31, 0.50))
+    for row_index in range(row_count):
+        if row_index % 2:
+            row_y = table_top - (row_index + 1) * row_height
+            canvas.fill_rect(MARGIN, row_y - row_height, table_width, row_height, (0.96, 0.97, 0.98))
+    canvas.stroke_rect(
+        MARGIN,
+        table_top - table_height,
+        table_width,
+        table_height,
+        color=(0.65, 0.69, 0.72),
+        width=0.6,
+    )
+    canvas.line(
+        MARGIN + pair_width,
+        table_top,
+        MARGIN + pair_width,
+        table_top - table_height,
+        color=(0.65, 0.69, 0.72),
+        width=0.6,
+    )
+    for pair_index in range(2):
+        pair_x = MARGIN + pair_index * pair_width
+        canvas.line(
+            pair_x + label_width,
+            table_top,
+            pair_x + label_width,
+            table_top - table_height,
+            color=(0.65, 0.69, 0.72),
+            width=0.6,
+        )
+        canvas.text(
+            pair_x + 5,
+            table_top - 17,
+            tr("Parâmetro"),
+            7.0,
+            bold=True,
+            color=(1, 1, 1),
+            preview_width=label_width - 10,
+        )
+        canvas.text(
+            pair_x + label_width + 5,
+            table_top - 17,
+            tr("Valor"),
+            7.0,
+            bold=True,
+            color=(1, 1, 1),
+            preview_width=value_width - 10,
+        )
+
+    for row_index in range(row_count):
+        row_y = table_top - (row_index + 1) * row_height
+        canvas.line(
+            MARGIN,
+            row_y,
+            MARGIN + table_width,
+            row_y,
+            color=(0.65, 0.69, 0.72),
+            width=0.6,
+        )
+        for pair_index in range(2):
+            label, value = configuration[row_index * 2 + pair_index]
+            pair_x = MARGIN + pair_index * pair_width
             canvas.text(
-                x,
-                y - line_index * 10,
-                line,
-                8.5,
+                pair_x + 5,
+                row_y - 17,
+                _fit_text(label, label_width - 10, 7.2),
+                7.2,
                 color=(0.16, 0.18, 0.20),
+                preview_width=label_width - 10,
+            )
+            canvas.text(
+                pair_x + label_width + 5,
+                row_y - 17,
+                _fit_text(value, value_width - 10, 7.2),
+                7.2,
+                bold=True,
+                color=(0.08, 0.18, 0.28),
+                preview_width=value_width - 10,
             )
 
     canvas.text(
         MARGIN,
-        328,
+        458,
         _fit_text(
-            f"{profile.graph_title} ({unit} × {'s' if profile.use_time_axis else 'mm'})",
+            f"{tr(profile.graph_title)} ({unit} × {'s' if profile.use_time_axis else 'mm'})",
             PAGE_WIDTH - 2 * MARGIN,
             11,
         ),
@@ -266,12 +381,12 @@ def _summary_canvas(run: StoredRun, samples: list[Sample]) -> "_PdfCanvas":
         canvas,
         samples,
         unit,
-        MARGIN + 48,
-        78,
-        PAGE_WIDTH - 2 * MARGIN - 64,
-        224,
+        MARGIN + 42,
+        100,
+        PAGE_WIDTH - 2 * MARGIN - 56,
+        320,
         use_time_axis=profile.use_time_axis,
-        x_label=profile.x_label,
+        x_label=tr(profile.x_label),
     )
     _footer(canvas, 1, 1 + max(1, math.ceil(len(samples) / ROWS_PER_PAGE)))
     return canvas
@@ -288,38 +403,93 @@ def _data_canvas(
     acquired_count = len([sample for sample in run.samples if sample.acquired])
     total_pages = 1 + max(1, math.ceil(acquired_count / ROWS_PER_PAGE))
     page_number = 2 + offset // ROWS_PER_PAGE
-    _header(canvas, run, f"Tabela de aquisições - {profile.title}")
+    _header(canvas, run, f"{tr('Tabela de aquisições')} - {tr(profile.title)}")
     columns = [
-        ("#", 34),
-        ("Tempo (s)", 78),
-        (f"Carga ({unit})", 92),
-        ("Posição (mm)", 96),
-        ("Desloc. (mm)", 103),
-        ("Ciclo", 48),
-        ("Etapa", 48),
-        ("Ação", 235),
+        ("#", 24),
+        (tr("Tempo (s)"), 58),
+        (tr("Carga ({unit})").format(unit=unit), 66),
+        (tr("Posição (mm)"), 72),
+        (tr("Desloc. (mm)"), 76),
+        (tr("Ciclo"), 38),
+        (tr("Etapa"), 38),
+        (tr("Ação"), 151),
     ]
     table_width = sum(width for _, width in columns)
+    top = 710.0
+    header_height = 23.0
+    row_height = 21.0
+    row_count = max(1, len(samples))
+    table_bottom = top - header_height - row_count * row_height
+    canvas.fill_rect(MARGIN, top, table_width, header_height, (0.08, 0.31, 0.50))
+    for row_index in range(len(samples)):
+        y = top - header_height - (row_index + 1) * row_height
+        if row_index % 2:
+            canvas.fill_rect(MARGIN, y, table_width, row_height, (0.96, 0.97, 0.98))
+
+    # Grade completa, com divisórias em todas as colunas e linhas, como uma
+    # planilha, para facilitar a leitura e a conferência das aquisições.
+    canvas.stroke_rect(
+        MARGIN,
+        table_bottom,
+        table_width,
+        top - table_bottom,
+        color=(0.65, 0.69, 0.72),
+        width=0.6,
+    )
+    canvas.line(
+        MARGIN,
+        top - header_height,
+        MARGIN + table_width,
+        top - header_height,
+        color=(0.65, 0.69, 0.72),
+        width=0.6,
+    )
     x = MARGIN
-    top = 510.0
-    canvas.fill_rect(MARGIN, top, table_width, 23, (0.08, 0.31, 0.50))
+    for _, width in columns[:-1]:
+        x += width
+        canvas.line(
+            x,
+            table_bottom,
+            x,
+            top,
+            color=(0.65, 0.69, 0.72),
+            width=0.6,
+        )
+    for row_index in range(row_count):
+        y = top - header_height - (row_index + 1) * row_height
+        canvas.line(
+            MARGIN,
+            y,
+            MARGIN + table_width,
+            y,
+            color=(0.65, 0.69, 0.72),
+            width=0.6,
+        )
+
+    x = MARGIN
     for label, width in columns:
         canvas.text(
-            x + 5,
+            x + width / 2,
             top + 8,
-            _fit_text(label, width - 10, 7.5),
-            7.5,
+            _fit_text(label, width - 8, 6.8),
+            6.8,
             bold=True,
+            align="center",
             color=(1, 1, 1),
+            preview_width=width - 8,
         )
         x += width
 
     if not samples:
-        canvas.text(MARGIN + 8, top - 28, "Nenhuma aquisição registrada.", 9)
+        canvas.text(
+            MARGIN + table_width / 2,
+            table_bottom + row_height / 2,
+            tr("Nenhuma aquisição registrada."),
+            9,
+            align="center",
+        )
     for row_index, sample in enumerate(samples):
-        y = top - (row_index + 1) * 21
-        if row_index % 2:
-            canvas.fill_rect(MARGIN, y, table_width, 21, (0.96, 0.97, 0.98))
+        y = top - header_height - (row_index + 1) * row_height
         values = [
             str(offset + row_index + 1),
             _number(sample.time_s),
@@ -328,26 +498,32 @@ def _data_canvas(
             _number(sample.displacement_mm),
             str(sample.cycle),
             str(sample.step),
-            ACTION_LABELS.get(sample.action, _clean_text(sample.action)),
+            tr(ACTION_LABELS.get(sample.action, _clean_text(sample.action))),
         ]
         x = MARGIN
         for value, (_, width) in zip(values, columns):
-            canvas.text(x + 5, y + 7, _clip(value, max(4, int(width / 5.2))), 7.5)
+            canvas.text(
+                x + width / 2,
+                y + 7,
+                _fit_text(value, width - 8, 6.8),
+                6.8,
+                align="center",
+                preview_width=width - 8,
+            )
             x += width
-        canvas.line(MARGIN, y, MARGIN + table_width, y, color=(0.84, 0.86, 0.88), width=0.35)
     _footer(canvas, page_number, total_pages)
     return canvas
 
 
 def _header(canvas: "_PdfCanvas", run: StoredRun, section: str) -> None:
-    canvas.text(MARGIN, 558, "M231 TEST LAB", 18, bold=True, color=(0.04, 0.25, 0.42))
-    canvas.text(MARGIN, 541, section, 9, color=(0.35, 0.39, 0.43))
-    canvas.text(PAGE_WIDTH - MARGIN, 558, f"RELATÓRIO #{run.id}", 11, bold=True, align="right", color=(0.04, 0.25, 0.42))
-    canvas.text(PAGE_WIDTH - MARGIN, 541, _format_date(run.started_at), 8, align="right", color=(0.35, 0.39, 0.43))
-    canvas.line(MARGIN, 532, PAGE_WIDTH - MARGIN, 532, color=(0.08, 0.31, 0.50), width=1.2)
+    canvas.text(MARGIN, 805, "M231 TEST LAB", 18, bold=True, color=(0.04, 0.25, 0.42))
+    canvas.text(MARGIN, 788, section, 9, color=(0.35, 0.39, 0.43))
+    canvas.text(PAGE_WIDTH - MARGIN, 805, f"{tr('RELATÓRIO')} #{run.id}", 11, bold=True, align="right", color=(0.04, 0.25, 0.42))
+    canvas.text(PAGE_WIDTH - MARGIN, 788, _format_date(run.started_at), 8, align="right", color=(0.35, 0.39, 0.43))
+    canvas.line(MARGIN, 779, PAGE_WIDTH - MARGIN, 779, color=(0.08, 0.31, 0.50), width=1.2)
     canvas.text(
         MARGIN,
-        518,
+        752,
         _fit_text(run.program.name, PAGE_WIDTH - 2 * MARGIN, 10.5),
         10.5,
         bold=True,
@@ -356,8 +532,15 @@ def _header(canvas: "_PdfCanvas", run: StoredRun, section: str) -> None:
 
 def _footer(canvas: "_PdfCanvas", page: int, total: int) -> None:
     canvas.line(MARGIN, 31, PAGE_WIDTH - MARGIN, 31, color=(0.75, 0.77, 0.79), width=0.5)
-    canvas.text(MARGIN, 18, "Gerado pelo M231 Test Lab", 7, color=(0.45, 0.47, 0.49))
-    canvas.text(PAGE_WIDTH - MARGIN, 18, f"Página {page} de {total}", 7, align="right", color=(0.45, 0.47, 0.49))
+    canvas.text(MARGIN, 18, tr("Gerado pelo M231 Test Lab"), 7, color=(0.45, 0.47, 0.49))
+    canvas.text(
+        PAGE_WIDTH - MARGIN,
+        18,
+        tr("Página {page} de {total}").format(page=page, total=total),
+        7,
+        align="right",
+        color=(0.45, 0.47, 0.49),
+    )
 
 
 def _draw_graph(
@@ -374,7 +557,7 @@ def _draw_graph(
 ) -> None:
     canvas.stroke_rect(x, y, width, height, color=(0.55, 0.58, 0.60), width=0.7)
     if not samples:
-        canvas.text(x + width / 2, y + height / 2, "Sem aquisições", 9, align="center", color=(0.45, 0.47, 0.49))
+        canvas.text(x + width / 2, y + height / 2, tr("Sem aquisições"), 9, align="center", color=(0.45, 0.47, 0.49))
         return
     values_x = [sample.time_s for sample in samples] if use_time_axis else [sample.displacement_mm for sample in samples]
     values_y = [force_from_kn(sample.force_kn, unit) for sample in samples]
@@ -409,14 +592,32 @@ def _draw_graph(
         for sample, value_x in zip(samples, values_x)
     ]
     canvas.polyline(points, color=(0.02, 0.42, 0.72), width=1.3)
-    canvas.text(x + width / 2, y - 29, x_label or ("Tempo (s)" if use_time_axis else "Deslocamento (mm)"), 7.5, align="center")
-    canvas.text(x, y + height + 7, f"Carga ({unit})", 7.5)
+    canvas.text(x + width / 2, y - 29, x_label or tr("Tempo (s)" if use_time_axis else "Deslocamento (mm)"), 7.5, align="center")
+    canvas.text(x, y + height + 7, tr("Carga ({unit})").format(unit=unit), 7.5)
+
+
+def _run_ended_at(run: StoredRun, samples: list[Sample]) -> str:
+    """Retorna o fim persistido ou estima-o para históricos antigos."""
+    ended_at = str(getattr(run, "ended_at", "") or "")
+    if ended_at:
+        return ended_at
+    started_at = str(getattr(run, "started_at", "") or "")
+    try:
+        started = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        elapsed_s = max((float(item.time_s) for item in samples), default=0.0)
+        return (started + timedelta(seconds=elapsed_s)).isoformat()
+    except ValueError:
+        return started_at
 
 
 def _format_date(value: str) -> str:
     try:
         date = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return date.strftime("%d/%m/%Y %H:%M:%S UTC")
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return date.astimezone().strftime("%d/%m/%Y %H:%M:%S")
     except ValueError:
         return _clean_text(value)
 
@@ -476,6 +677,7 @@ class _PdfCanvas:
         bold: bool = False,
         align: str = "left",
         color: tuple[float, float, float] = (0, 0, 0),
+        preview_width: float | None = None,
     ) -> None:
         text = _clean_text(value)
         self.preview_commands.append(
@@ -487,6 +689,7 @@ class _PdfCanvas:
                 size=size,
                 bold=bold,
                 align=align,
+                preview_width=preview_width,
             )
         )
         approximate_width = len(text) * size * 0.49

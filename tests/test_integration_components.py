@@ -1,4 +1,5 @@
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 import unittest
 
@@ -15,6 +16,7 @@ from m231pro.core.simulation import (
 )
 from m231pro.core.storage import ResultsRepository
 from m231pro.hardware.backend import LocalMachineBackend, MachineState
+from m231pro.i18n import set_language
 
 
 class TestIntegrationComponents(unittest.TestCase):
@@ -89,7 +91,14 @@ class TestIntegrationComponents(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as directory:
             repository = ResultsRepository(Path(directory) / "results.sqlite3")
-            run_id = repository.save_run(program, samples, "máquina física", "concluído")
+            run_id = repository.save_run(
+                program,
+                samples,
+                "máquina física",
+                "concluído",
+                started_at="2026-12-06T17:00:00+00:00",
+                ended_at="2026-12-06T17:00:06+00:00",
+            )
             run = repository.get_run(run_id)
 
         self.assertIsNotNone(run)
@@ -98,6 +107,8 @@ class TestIntegrationComponents(unittest.TestCase):
         self.assertEqual(program.steps, run.program.steps)
         self.assertEqual(samples, run.samples)
         self.assertEqual("máquina física", run.mode)
+        self.assertEqual("2026-12-06T17:00:00+00:00", run.started_at)
+        self.assertEqual("2026-12-06T17:00:06+00:00", run.ended_at)
 
     def test_checkpoint_never_persists_physical_or_manual_machine_state(self):
         program = compression_return_template()
@@ -175,7 +186,7 @@ class TestIntegrationComponents(unittest.TestCase):
             self.assertEqual([], list(root.glob("*.pdf")))
 
         self.assertEqual(3, len(pages))
-        self.assertTrue(all(page.width > page.height for page in pages))
+        self.assertTrue(all(page.height > page.width for page in pages))
         preview_texts = [
             command.text
             for page in pages
@@ -184,6 +195,134 @@ class TestIntegrationComponents(unittest.TestCase):
         ]
         self.assertIn(f"RELATÓRIO #{run_id}", preview_texts)
         self.assertIn("Página 3 de 3", preview_texts)
+
+    def test_report_preview_contains_test_start_and_end_datetime(self):
+        program = compression_return_template()
+        samples = [Sample(6.0, 1.25, 10.0, 10.0, 1, 1, "compressao", True)]
+        with tempfile.TemporaryDirectory() as directory:
+            repository = ResultsRepository(Path(directory) / "results.sqlite3")
+            run_id = repository.save_run(
+                program,
+                samples,
+                "local",
+                "concluído",
+                started_at="2026-12-06T17:00:00+00:00",
+                ended_at="2026-12-06T17:00:06+00:00",
+            )
+            run = repository.get_run(run_id)
+            pages = report_preview_pages(run)
+
+        preview_texts = [
+            command.text
+            for page in pages
+            for command in page.commands
+            if command.kind == "text"
+        ]
+        self.assertIn("Início do teste", preview_texts)
+        self.assertIn("Fim do teste", preview_texts)
+        expected_start = datetime.fromisoformat(
+            "2026-12-06T17:00:00+00:00"
+        ).astimezone().strftime("%d/%m/%Y %H:%M:%S")
+        expected_end = datetime.fromisoformat(
+            "2026-12-06T17:00:06+00:00"
+        ).astimezone().strftime("%d/%m/%Y %H:%M:%S")
+        self.assertIn(expected_start, preview_texts)
+        self.assertIn(expected_end, preview_texts)
+
+    def test_report_preview_uses_selected_language(self):
+        program = compression_return_template()
+        samples = [Sample(6.0, 1.25, 10.0, 10.0, 1, 1, "compressao", True)]
+        with tempfile.TemporaryDirectory() as directory:
+            repository = ResultsRepository(Path(directory) / "results.sqlite3")
+            run_id = repository.save_run(program, samples, "local", "concluído")
+            run = repository.get_run(run_id)
+
+        try:
+            set_language("en")
+            preview_texts = [
+                command.text
+                for page in report_preview_pages(run)
+                for command in page.commands
+                if command.kind == "text"
+            ]
+        finally:
+            set_language("pt")
+
+        self.assertIn("Test summary - Compression", preview_texts)
+        self.assertIn("Test configuration", preview_texts)
+        self.assertIn("Parameter", preview_texts)
+        self.assertIn("Acquisition table - Compression", preview_texts)
+        self.assertIn("Page 2 of 2", preview_texts)
+        self.assertNotIn("Resumo do ensaio - Compressão", preview_texts)
+        self.assertNotIn("Configuração do ensaio", preview_texts)
+        self.assertNotIn("Modo", preview_texts)
+
+    def test_summary_table_grid_is_drawn_after_alternating_row_fills(self):
+        program = compression_return_template()
+        samples = [Sample(6.0, 1.25, 10.0, 10.0, 1, 1, "compressao", True)]
+        with tempfile.TemporaryDirectory() as directory:
+            repository = ResultsRepository(Path(directory) / "results.sqlite3")
+            run_id = repository.save_run(program, samples, "local", "concluído")
+            run = repository.get_run(run_id)
+
+        commands = report_preview_pages(run)[0].commands
+        alternating_fills = [
+            index
+            for index, command in enumerate(commands)
+            if command.kind == "fill_rect" and command.color == (0.96, 0.97, 0.98)
+        ]
+        table_vertical_lines = [
+            index
+            for index, command in enumerate(commands)
+            if command.kind == "line"
+            and command.coordinates[0] == command.coordinates[2]
+            and command.coordinates[1] == 610.0
+        ]
+
+        self.assertTrue(alternating_fills)
+        self.assertEqual(3, len(table_vertical_lines))
+        self.assertLess(max(alternating_fills), min(table_vertical_lines))
+
+    def test_acquisition_table_has_excel_grid_and_centered_content(self):
+        program = compression_return_template()
+        samples = [
+            Sample(6.0, 1.25, 10.0, 10.0, 1, 1, "compressao", True),
+            Sample(12.0, 2.5, 20.0, 20.0, 1, 2, "retorno", True),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            repository = ResultsRepository(Path(directory) / "results.sqlite3")
+            run_id = repository.save_run(program, samples, "local", "concluído")
+            run = repository.get_run(run_id)
+
+        commands = report_preview_pages(run)[1].commands
+        table_text = [
+            command
+            for command in commands
+            if command.kind == "text" and 645.0 <= command.coordinates[1] <= 718.0
+        ]
+        centered_text = [command for command in table_text if command.align == "center"]
+        vertical_lines = [
+            command
+            for command in commands
+            if command.kind == "line"
+            and command.coordinates[0] == command.coordinates[2]
+            and command.coordinates[1] == 645.0
+            and command.coordinates[3] == 710.0
+        ]
+        horizontal_lines = [
+            command
+            for command in commands
+            if command.kind == "line"
+            and command.coordinates[1] == command.coordinates[3]
+            and command.coordinates[0] == 36.0
+            and command.coordinates[2] == 559.0
+            and 645.0 <= command.coordinates[1] <= 687.0
+        ]
+
+        self.assertEqual(24, len(centered_text))
+        self.assertEqual(7, len(vertical_lines))
+        self.assertEqual(3, len(horizontal_lines))
+        self.assertTrue(all(command.align == "center" for command in table_text))
 
     def test_compression_report_uses_displacement_curve_and_compression_fields(self):
         program = compression_return_template()

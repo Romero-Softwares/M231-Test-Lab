@@ -132,6 +132,62 @@ class TestSimulationEngine(unittest.TestCase):
         self.assertFalse(any(sample.action == "descompressao" for sample in samples))
         self.assertLessEqual(samples[-1].time_s, program.duration_h * 3600.0)
 
+    def test_traction_never_exceeds_target_force_or_displacement(self):
+        program = traction_pin_template()
+        program.duration_h = 0.001
+        program.acquisition_interval_s = 1.0
+        program.load_profile = [
+            {"time_s": 0.0, "force_kn": 0.0},
+            {"time_s": 1.0, "force_kn": program.target_force_kn * 2.0},
+        ]
+
+        with self.assertRaisesRegex(ValueError, "carga-alvo"):
+            program.validate()
+
+        program.load_profile[-1]["force_kn"] = program.target_force_kn
+        samples = list(TractionEngine(program).samples())
+        traction_samples = [sample for sample in samples if sample.action == "tracao"]
+
+        self.assertTrue(traction_samples)
+        self.assertLessEqual(
+            max(abs(sample.force_kn) for sample in traction_samples),
+            program.target_force_kn,
+        )
+        self.assertLessEqual(
+            max(abs(sample.displacement_mm) for sample in traction_samples),
+            program.target_force_kn / program.traction_stiffness_kn_mm,
+        )
+
+    def test_traction_caps_over_target_force_from_offline_provider(self):
+        program = traction_pin_template()
+        program.duration_h = 0.001
+        program.acquisition_interval_s = 1.0
+
+        samples = list(
+            TractionEngine(
+                program,
+                force_provider=lambda _position, _displacement, _time: (
+                    program.target_force_kn * 10.0
+                ),
+            ).samples()
+        )
+        traction_samples = [sample for sample in samples if sample.action == "tracao"]
+
+        self.assertTrue(traction_samples)
+        self.assertTrue(
+            all(
+                sample.force_kn == program.target_force_kn
+                for sample in traction_samples
+            )
+        )
+        self.assertTrue(
+            all(
+                sample.displacement_mm
+                == program.target_force_kn / program.traction_stiffness_kn_mm
+                for sample in traction_samples
+            )
+        )
+
     def test_traction_resume_during_return_keeps_current_position(self):
         program = traction_pin_template()
         program.duration_h = 0.001

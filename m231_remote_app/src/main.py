@@ -95,8 +95,8 @@ def remote_chart_shapes(
     shapes: list[Any] = [
         CanvasLine(left, top, left, bottom, paint=ft.Paint(color="#98A2B3", stroke_width=1)),
         CanvasLine(left, bottom, right, bottom, paint=ft.Paint(color="#98A2B3", stroke_width=1)),
-        # Keep the axis title away from the maximum-value label on small canvases.
-        CanvasText(8, height / 2 - 7, "Posição (mm)", style=ft.TextStyle(color="#475467", size=12)),
+        # Keep both axis titles below the graph, alongside the time title.
+        CanvasText(left + 8, bottom + 12, "Posição (mm)", style=ft.TextStyle(color="#475467", size=12)),
         CanvasText(right - 45, bottom + 12, "Tempo (s)", style=ft.TextStyle(color="#475467", size=12)),
     ]
     points: list[tuple[float, float, float]] = []

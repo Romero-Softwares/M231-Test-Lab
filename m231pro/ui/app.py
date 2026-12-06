@@ -12,7 +12,9 @@ import queue
 import secrets
 import threading
 import time
+import tempfile
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 from m231pro.config import (
@@ -34,6 +36,7 @@ from m231pro.core.storage import ResultsRepository
 from m231pro.hardware.backend import LocalMachineBackend, MachineController, MachineState
 from m231pro.hardware.ftdi import FtdiProbeResult, probe_project_ftdi
 from m231pro.hardware.m231 import NativeM231Backend
+from m231pro.i18n import available_languages, get_language, language_name, set_language, tr
 from remote_control.identity import machine_credential, station_id
 from remote_control.pairing import (
     STATION_HEARTBEAT_INTERVAL_S,
@@ -73,11 +76,27 @@ ACTION_LABELS = {
     "aguardar_etapa": "Espera após a etapa",
     "limite_seguranca": "PARADA POR CARGA",
 }
+SPECIMEN_LABELS = {
+    "compressao": "Compressão",
+    "tracao_pino": "Tração — pino",
+    "tracao_mola": "Tração — mola",
+}
 LABEL_ACTIONS = {
     label: action
     for action, label in ACTION_LABELS.items()
     if action not in ("aguardar_descompressao", "aguardar_etapa", "limite_seguranca")
 }
+
+
+def specimen_label(value: str) -> str:
+    return tr(SPECIMEN_LABELS.get(value, value))
+
+
+def specimen_key(value: str) -> str:
+    for key, label in SPECIMEN_LABELS.items():
+        if value in (key, label, tr(label)):
+            return key
+    return value
 
 AUTO_CONNECT_INITIAL_DELAY_MS = 250
 AUTO_CONNECT_RETRY_MS = 3000
@@ -109,13 +128,21 @@ def machine_connection_presentation(
 ) -> tuple[str, str]:
     """Separa o estado da maquina da disponibilidade do sistema local."""
     if result is not None and result.devices:
-        return ("Conex\u00e3o OK", "Conex\u00e3o OK")
+        return (tr("Conex\u00e3o OK"), tr("Conex\u00e3o OK"))
 
-    diagnostic = result.message if result is not None else "Nenhuma maquina conectada."
+    diagnostic = result.message if result is not None else tr("Nenhuma maquina conectada.")
     return (
-        "MAQUINA OFFLINE - sistema disponivel",
-        f"{diagnostic} O sistema continua funcionando normalmente em modo local.",
+        tr("MAQUINA OFFLINE - sistema disponivel"),
+        f"{diagnostic} {tr('O sistema continua funcionando normalmente em modo local.')}",
     )
+
+
+def current_machine_connection_presentation(machine: object | None) -> tuple[str, str]:
+    """Retorna o estado exibido sem perder uma conexao ja estabelecida."""
+    backend = getattr(machine, "backend", None)
+    if getattr(backend, "is_physical", False):
+        return tr("Conex\u00e3o OK"), tr("Conex\u00e3o OK")
+    return machine_connection_presentation(None)
 
 
 def remaining_delay_ms(sample_time_s: float, started_at: float, now: float) -> int:
@@ -156,12 +183,23 @@ def format_elapsed_display(elapsed_s: float) -> str:
     return f"{hours} h {minutes:02d} min {seconds:02d} s"
 
 
+def format_local_datetime(value: object) -> str:
+    """Converte timestamps persistidos em UTC para o fuso local do sistema."""
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone().strftime("%d/%m/%Y %H:%M:%S")
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def format_stage_status(cycle: int, cycles: int, action: str, step: int) -> str:
     """Exibe o estado sem tratar a amostra inicial como etapa programada."""
-    status = f"Ciclo {cycle}/{cycles} · {ACTION_LABELS.get(action, 'Início')}"
+    status = f"{tr('Ciclo')} {cycle}/{cycles} · {tr(ACTION_LABELS.get(action, 'Início'))}"
     if action == "inicio" or step <= 0:
         return status
-    return f"{status} · etapa {step}"
+    return f"{status} · {tr('etapa')} {step}"
 
 
 def format_force(value_kn: float, unit: str = "kN", decimals: int | None = None) -> str:
@@ -274,15 +312,32 @@ def draw_report_preview_page(canvas: tk.Canvas, page: ReportPreviewPage) -> None
             x, y = point(*command.coordinates)
             anchor = {"left": "sw", "center": "s", "right": "se"}[command.align]
             font_size = max(5, round(command.size * scale))
-            font = ("Arial", font_size, "bold" if command.bold else "normal")
-            canvas.create_text(
-                x,
-                y,
-                text=command.text,
-                fill=color,
-                font=font,
-                anchor=anchor,
-            )
+            weight = "bold" if command.bold else "normal"
+            text_options = {
+                "text": command.text,
+                "fill": color,
+                "anchor": anchor,
+            }
+            if command.preview_width is not None:
+                available_width = max(1, round(command.preview_width * scale))
+                while font_size > 4:
+                    measured_font = tkfont.Font(
+                        family="Arial",
+                        size=font_size,
+                        weight=weight,
+                    )
+                    if measured_font.measure(command.text) <= available_width:
+                        break
+                    font_size -= 1
+                text_options["width"] = available_width
+                if command.align == "center":
+                    text_options["justify"] = "center"
+                elif command.align == "right":
+                    text_options["justify"] = "right"
+                else:
+                    text_options["justify"] = "left"
+            text_options["font"] = ("Arial", font_size, weight)
+            canvas.create_text(x, y, **text_options)
         elif command.kind in ("line", "polyline"):
             coordinates = command.coordinates
             points = []
@@ -389,7 +444,7 @@ class TestProLabApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         apply_application_icon(self)
-        self.title("M231 Test Lab — Programador de Ensaios")
+        self.title(tr("M231 Test Lab — Programador de Ensaios"))
         self.geometry("1240x760")
         self.minsize(1040, 650)
         maximize_main_window(self)
@@ -421,6 +476,7 @@ class TestProLabApp(tk.Tk):
         self.run_list_tree: ttk.Treeview | None = None
         self._session_runs: list[dict[str, object]] = []
         self._current_run_started_at = ""
+        self._current_run_finished_at = ""
         self._auto_connect_job: str | None = None
         self._connection_poll_job: str | None = None
         self._connection_thread: threading.Thread | None = None
@@ -460,7 +516,7 @@ class TestProLabApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._terminate_old_processes)
         self.after(0, self._recover_checkpoint)
         self.after(100, self._poll_machine)
-        self.status_var.set("Procurando a máquina automaticamente...")
+        self.status_var.set(tr("Procurando a máquina automaticamente..."))
         self._schedule_auto_connect(AUTO_CONNECT_INITIAL_DELAY_MS)
 
     def _build_style(self) -> None:
@@ -470,6 +526,11 @@ class TestProLabApp(tk.Tk):
         style.configure("Title.TLabel", font=("Segoe UI", 16, "bold"))
         style.configure("Status.TLabel", font=("Segoe UI", 11, "bold"))
         style.configure("Danger.TButton", foreground="#a40000")
+        style.configure(
+            "Print.TButton",
+            font=("Segoe UI Emoji", 18),
+            padding=(8, 5),
+        )
         style.configure(
             "Movement.TButton",
             font=("Segoe UI Symbol", 10, "bold"),
@@ -518,35 +579,80 @@ class TestProLabApp(tk.Tk):
             foreground=[("active", "#ffffff")],
         )
 
+    def _on_language_changed(self, _event=None) -> None:
+        selected = self.language_var.get()
+        language = next(
+            (code for code in available_languages() if language_name(code) == selected),
+            get_language(),
+        )
+        if language == get_language():
+            return
+        set_language(language)
+        self._refresh_ui_language()
+
+    def _refresh_ui_language(self) -> None:
+        """Aplica o idioma escolhido imediatamente na janela principal."""
+        was_running = self._running
+        was_paused = self._paused
+
+        for attribute in ("_settings_window", "_steps_window", "_pairing_window"):
+            window = getattr(self, attribute, None)
+            if window is not None and window.winfo_exists():
+                window.destroy()
+            setattr(self, attribute, None)
+        self.tree = None
+
+        for child in self.winfo_children():
+            child.destroy()
+
+        self.title(tr("M231 Test Lab — Programador de Ensaios"))
+        self._build_ui()
+        self._load_program_to_ui()
+        self._draw_chart()
+        self._refresh_run_list()
+        if was_running:
+            self.pause_button.configure(
+                text=tr("Continuar" if was_paused else "Pausar")
+            )
+        self.status_var.set(tr("Idioma alterado."))
+
     def _build_ui(self) -> None:
         toolbar = ttk.Frame(self, padding=10)
         toolbar.pack(fill="x")
-        ttk.Label(toolbar, text="M231 Test Lab", style="Title.TLabel").pack(side="left")
-        ttk.Button(toolbar, text="Novo", command=self._new_program).pack(side="left", padx=(20, 4))
-        ttk.Button(toolbar, text="Abrir", command=self._open_program).pack(side="left", padx=4)
-        ttk.Button(toolbar, text="Salvar", command=self._save_program).pack(side="left", padx=4)
-        ttk.Button(toolbar, text="Exportar CSV", command=self._export_csv).pack(side="left", padx=4)
+        ttk.Label(toolbar, text=tr("M231 Test Lab"), style="Title.TLabel").pack(side="left")
+        ttk.Button(toolbar, text=tr("Novo"), command=self._new_program).pack(side="left", padx=(20, 4))
+        ttk.Button(toolbar, text=tr("Abrir"), command=self._open_program).pack(side="left", padx=4)
+        ttk.Button(toolbar, text=tr("Salvar"), command=self._save_program).pack(side="left", padx=4)
+        ttk.Button(toolbar, text=tr("Exportar CSV"), command=self._export_csv).pack(side="left", padx=4)
         ttk.Button(
             toolbar,
-            text="Histórico permanente / Relatórios",
+            text=tr("Histórico permanente / Relatórios"),
             command=self._show_history,
         ).pack(side="left", padx=4)
         ttk.Button(
             toolbar,
-            text="Detectar hardware",
-            command=self._probe_hardware,
-        ).pack(side="left", padx=4)
-        ttk.Button(
-            toolbar,
-            text="Configurações do ensaio",
+            text=tr("Configurações do ensaio"),
             command=self._show_test_settings,
         ).pack(side="left", padx=4)
         ttk.Button(
             toolbar,
-            text="Controle remoto",
+            text=tr("Controle remoto"),
             command=self._show_app_pairing,
         ).pack(side="left", padx=4)
-        connection_label, _connection_detail = machine_connection_presentation(None)
+        ttk.Label(toolbar, text=tr("Idioma:")).pack(side="left", padx=(12, 4))
+        self.language_var = tk.StringVar(value=language_name(get_language()))
+        self.language_box = ttk.Combobox(
+            toolbar,
+            textvariable=self.language_var,
+            values=[language_name(code) for code in available_languages()],
+            state="readonly",
+            width=12,
+        )
+        self.language_box.pack(side="left", padx=4)
+        self.language_box.bind("<<ComboboxSelected>>", self._on_language_changed)
+        connection_label, _connection_detail = current_machine_connection_presentation(
+            self.machine
+        )
         self.hardware_var = tk.StringVar(value=connection_label)
         hardware_terminal = tk.Frame(
             toolbar,
@@ -583,7 +689,7 @@ class TestProLabApp(tk.Tk):
         body.add(left, weight=1)
         body.add(right, weight=1)
 
-        settings = ttk.LabelFrame(left, text="Configuração do ensaio", padding=8)
+        settings = ttk.LabelFrame(left, text=tr("Configuração do ensaio"), padding=8)
         settings.pack(fill="x")
         self.name_var = tk.StringVar()
         self.limit_var = tk.StringVar()
@@ -595,7 +701,7 @@ class TestProLabApp(tk.Tk):
         self.cycles_var = tk.StringVar()
         self.wait_before_return_var = tk.StringVar()
         self.acquisition_interval_var = tk.StringVar()
-        self.specimen_type_var = tk.StringVar(value="compressao")
+        self.specimen_type_var = tk.StringVar(value=specimen_label("compressao"))
         self.standard_var = tk.StringVar()
         self.duration_h_var = tk.StringVar()
         self.acquisition_interval_s_var = tk.StringVar()
@@ -605,17 +711,17 @@ class TestProLabApp(tk.Tk):
         self.auto_return_traction_var = tk.BooleanVar(value=True)
         field_rows = (
             (
-                ("Nome", self.name_var, 28),
+                (tr("Nome"), self.name_var, 28),
                 ("Carga limite — segurança", self.limit_var, 16),
-                ("Unidade de carga", self.force_unit_var, 6),
-                ("Posição inicial (mm)", self.initial_var, 9),
+                (tr("Unidade de carga"), self.force_unit_var, 6),
+                (tr("Posição inicial (mm)"), self.initial_var, 9),
             ),
             (
-                ("Posição mínima (mm)", self.min_position_var, 9),
-                ("Posição máxima (mm)", self.max_position_var, 9),
-                ("Ciclos", self.cycles_var, 6),
-                ("Espera antes de descomprimir (s)", self.wait_before_return_var, 9),
-                ("Aquisição a cada (mm)", self.acquisition_interval_var, 9),
+                (tr("Posição mínima (mm)"), self.min_position_var, 9),
+                (tr("Posição máxima (mm)"), self.max_position_var, 9),
+                (tr("Ciclos"), self.cycles_var, 6),
+                (tr("Espera antes de descomprimir (s)"), self.wait_before_return_var, 9),
+                (tr("Aquisição a cada (mm)"), self.acquisition_interval_var, 9),
             ),
         )
         for row, fields in enumerate(field_rows):
@@ -624,7 +730,7 @@ class TestProLabApp(tk.Tk):
             for label, variable, width in fields:
                 field = ttk.Frame(field_row)
                 field.pack(side="left", anchor="n", padx=(0, 12), pady=(0, 5))
-                ttk.Label(field, text=label).pack(anchor="w")
+                ttk.Label(field, text=tr(label)).pack(anchor="w")
                 if variable is self.force_unit_var:
                     editor = ttk.Combobox(
                         field,
@@ -641,19 +747,19 @@ class TestProLabApp(tk.Tk):
         traction_row = ttk.Frame(settings)
         traction_row.grid(row=2, column=0, sticky="w")
         for label, variable, width in (
-            ("Corpo de prova", self.specimen_type_var, 16),
-            ("Norma/procedimento", self.standard_var, 34),
-            ("Duracao (h)", self.duration_h_var, 9),
-            ("Aquisicao temporal (s)", self.acquisition_interval_s_var, 9),
-            ("Carga-alvo (kN)", self.target_force_var, 10),
-            ("Perfil JSON [{time_s,force_kn}]", self.load_profile_var, 36),
+            (tr("Corpo de prova"), self.specimen_type_var, 16),
+            (tr("Norma/procedimento"), self.standard_var, 34),
+            (tr("Duracao (h)"), self.duration_h_var, 9),
+            (tr("Aquisicao temporal (s)"), self.acquisition_interval_s_var, 9),
+            (tr("Carga-alvo (kN)"), self.target_force_var, 10),
+            (tr("Perfil JSON [{time_s,force_kn}]"), self.load_profile_var, 36),
         ):
             field = ttk.Frame(traction_row)
             field.pack(side="left", anchor="n", padx=(0, 12), pady=(0, 5))
             label_widget = ttk.Label(
                 field,
                 text=(
-                    f"Carga-alvo ({self.force_unit_var.get()})"
+                    f"{tr('Carga-alvo')} ({self.force_unit_var.get()})"
                     if variable is self.target_force_var
                     else label
                 ),
@@ -662,13 +768,19 @@ class TestProLabApp(tk.Tk):
             if variable is self.target_force_var:
                 self._target_force_labels.append(label_widget)
             if variable is self.specimen_type_var:
-                editor = ttk.Combobox(field, textvariable=variable, values=SPECIMEN_TYPES, state="readonly", width=width)
+                editor = ttk.Combobox(
+                    field,
+                    textvariable=variable,
+                    values=[specimen_label(value) for value in SPECIMEN_TYPES],
+                    state="readonly",
+                    width=width,
+                )
             else:
                 editor = ttk.Entry(field, textvariable=variable, width=width)
             editor.pack(anchor="w", pady=(1, 0))
 
         settings.pack_forget()
-        settings_summary = ttk.LabelFrame(left, text="Configuração atual", padding=8)
+        settings_summary = ttk.LabelFrame(left, text=tr("Configuração atual"), padding=8)
         settings_summary.pack(fill="x")
         self.settings_summary_var = tk.StringVar()
         ttk.Label(settings_summary, textvariable=self.settings_summary_var, justify="left").pack(
@@ -676,26 +788,26 @@ class TestProLabApp(tk.Tk):
         )
         ttk.Button(
             settings_summary,
-            text="Abrir configurações",
+            text=tr("Abrir configurações"),
             command=self._show_test_settings,
         ).pack(side="right", padx=(10, 0))
 
         presets = ttk.Frame(left, padding=(0, 8))
         presets.pack(fill="x")
-        ttk.Label(presets, text="Modelos:").pack(side="left")
+        ttk.Label(presets, text=tr("Modelos:")).pack(side="left")
         ttk.Button(
             presets,
-            text="Compressão + retorno",
+            text=tr("Compressão + retorno"),
             command=lambda: self._apply_template(compression_return_template()),
         ).pack(side="left", padx=5)
         ttk.Button(
             presets,
-            text="Cíclico",
+            text=tr("Cíclico"),
             command=lambda: self._apply_template(cyclic_template()),
         ).pack(side="left", padx=5)
-        ttk.Button(presets, text="Tracao pino", command=lambda: self._apply_template(traction_pin_template())).pack(side="left", padx=5)
-        ttk.Button(presets, text="Tracao mola", command=lambda: self._apply_template(traction_spring_template())).pack(side="left", padx=5)
-        self.steps_button_var = tk.StringVar(value="Etapas programadas")
+        ttk.Button(presets, text=tr("Tracao pino"), command=lambda: self._apply_template(traction_pin_template())).pack(side="left", padx=5)
+        ttk.Button(presets, text=tr("Tracao mola"), command=lambda: self._apply_template(traction_spring_template())).pack(side="left", padx=5)
+        self.steps_button_var = tk.StringVar(value=tr("Etapas programadas"))
         ttk.Button(
             presets,
             textvariable=self.steps_button_var,
@@ -703,7 +815,7 @@ class TestProLabApp(tk.Tk):
         ).pack(side="left", padx=(14, 5))
         chart_box = ttk.LabelFrame(
             left,
-            text="Aquisições do ensaio — posição × tempo",
+            text=tr("Aquisições do ensaio — posição × tempo"),
             padding=6,
         )
         chart_box.pack(fill="both", expand=True)
@@ -711,36 +823,36 @@ class TestProLabApp(tk.Tk):
         self.chart.pack(fill="both", expand=True)
         self.chart.bind("<Configure>", lambda _event: self._draw_chart())
 
-        controls = ttk.LabelFrame(right, text="Execução", padding=10)
+        controls = ttk.LabelFrame(right, text=tr("Execução"), padding=10)
         controls.pack(fill="x")
         run_controls = ttk.Frame(controls)
         run_controls.pack(fill="x")
-        ttk.Button(run_controls, text="▶ Executar ensaio", command=self._start).pack(side="left")
-        self.pause_button = ttk.Button(run_controls, text="Pausar", command=self._toggle_pause)
+        ttk.Button(run_controls, text=tr("▶ Executar ensaio"), command=self._start).pack(side="left")
+        self.pause_button = ttk.Button(run_controls, text=tr("Pausar"), command=self._toggle_pause)
         self.pause_button.pack(side="left", padx=5)
-        ttk.Button(run_controls, text="■ Parar", style="Danger.TButton", command=self._stop).pack(side="left")
-        self.machine_state_var = tk.StringVar(value="Pronta em modo local")
+        ttk.Button(run_controls, text=tr("■ Parar"), style="Danger.TButton", command=self._stop).pack(side="left")
+        self.machine_state_var = tk.StringVar(value=tr("Pronta em modo local"))
         ttk.Label(run_controls, textvariable=self.machine_state_var).pack(side="right")
 
-        manual = ttk.LabelFrame(controls, text="Movimentação manual", padding=8)
+        manual = ttk.LabelFrame(controls, text=tr("Movimentação manual"), padding=8)
         manual.pack(fill="x", pady=(10, 0))
         self.manual_speed_var = tk.StringVar(value="100")
         speed_controls = ttk.Frame(manual)
         speed_controls.pack(anchor="center")
-        ttk.Label(speed_controls, text="Velocidade").pack(side="left")
+        ttk.Label(speed_controls, text=tr("Velocidade")).pack(side="left")
         ttk.Entry(
             speed_controls,
             textvariable=self.manual_speed_var,
             width=8,
             justify="center",
         ).pack(side="left", padx=(6, 3))
-        ttk.Label(speed_controls, text="mm/min").pack(side="left")
+        ttk.Label(speed_controls, text=tr("mm/min")).pack(side="left")
 
         movement_buttons = ttk.Frame(manual, padding=(0, 7, 0, 5))
         movement_buttons.pack(anchor="center")
         self.up_button = ttk.Button(
             movement_buttons,
-            text="▲  SUBIR",
+            text=tr("▲  SUBIR"),
             width=15,
             style="Movement.TButton",
             command=lambda: self._manual_jog(1),
@@ -748,7 +860,7 @@ class TestProLabApp(tk.Tk):
         self.up_button.grid(row=0, column=0, padx=3)
         self.manual_stop_button = ttk.Button(
             movement_buttons,
-            text="■  PARAR",
+            text=tr("■  PARAR"),
             width=15,
             style="MovementStop.TButton",
             command=self._manual_stop,
@@ -756,7 +868,7 @@ class TestProLabApp(tk.Tk):
         self.manual_stop_button.grid(row=0, column=1, padx=3)
         self.down_button = ttk.Button(
             movement_buttons,
-            text="▼  DESCER",
+            text=tr("▼  DESCER"),
             width=15,
             style="Movement.TButton",
             command=lambda: self._manual_jog(-1),
@@ -767,17 +879,17 @@ class TestProLabApp(tk.Tk):
         reference_buttons.pack(anchor="center")
         ttk.Button(
             reference_buttons,
-            text="↶ Retornar posição",
+            text=tr("↶ Retornar posição"),
             command=self._return_position,
         ).pack(side="left", padx=3)
         ttk.Button(
             reference_buttons,
-            text="◎ Zerar posição",
+            text=tr("◎ Zerar posição"),
             command=self._zero_position,
         ).pack(side="left", padx=3)
         ttk.Button(
             reference_buttons,
-            text="Ø Zerar carga",
+            text=tr("Ø Zerar carga"),
             command=self._zero_force,
         ).pack(side="left", padx=3)
 
@@ -787,19 +899,19 @@ class TestProLabApp(tk.Tk):
         self.position_var = tk.StringVar(value="0,00 mm")
         self.displacement_var = tk.StringVar(value="0,00 mm")
         self.time_var = tk.StringVar(value="0,00 s")
-        self.stage_var = tk.StringVar(value="Aguardando")
+        self.stage_var = tk.StringVar(value=tr("Aguardando"))
         metric_fields = (
-            ("Carga", self.force_var),
-            ("Posição", self.position_var),
-            ("Deslocamento", self.displacement_var),
-            ("Tempo", self.time_var),
+            (tr("Carga"), self.force_var),
+            (tr("Posição"), self.position_var),
+            (tr("Deslocamento"), self.displacement_var),
+            (tr("Tempo"), self.time_var),
         )
         for column, (label, variable) in enumerate(metric_fields):
             ttk.Label(metrics, text=label, foreground="#555").grid(row=0, column=column, sticky="w", padx=(0 if column == 0 else 22, 0))
             ttk.Label(metrics, textvariable=variable, style="Status.TLabel").grid(row=1, column=column, sticky="w", padx=(0 if column == 0 else 22, 0))
         ttk.Label(metrics, textvariable=self.stage_var).grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
-        runs_box = ttk.LabelFrame(right, text="Ensaios desta sessão", padding=6)
+        runs_box = ttk.LabelFrame(right, text=tr("Ensaios desta sessão"), padding=6)
         runs_box.pack(fill="both", expand=True, pady=(0, 4))
         run_columns = ("id", "date", "name", "mode", "status", "samples")
         self.run_list_tree = ttk.Treeview(
@@ -809,17 +921,17 @@ class TestProLabApp(tk.Tk):
             height=8,
             selectmode="extended",
         )
-        self.run_list_tree.heading("#0", text="Sel.", anchor="center")
+        self.run_list_tree.heading("#0", text=tr("Sel."), anchor="center")
         self.run_list_tree.column(
             "#0", width=46, minwidth=46, stretch=False, anchor="center"
         )
         run_headings = {
             "id": "#",
-            "date": "Data UTC",
-            "name": "Ensaio",
-            "mode": "Modo",
-            "status": "Estado",
-            "samples": "Aquisições",
+            "date": tr("Data local"),
+            "name": tr("Ensaio"),
+            "mode": tr("Modo"),
+            "status": tr("Estado"),
+            "samples": tr("Aquisições"),
         }
         run_widths = {
             "id": 45,
@@ -864,14 +976,14 @@ class TestProLabApp(tk.Tk):
         run_actions.pack(fill="x")
         ttk.Button(
             run_actions,
-            text="Remover selecionados",
+            text=tr("Remover selecionados"),
             style="Danger.TButton",
             command=self._delete_selected_run,
         ).pack(side="right")
         self._refresh_run_list()
 
         self.status_var = tk.StringVar(
-            value="Sistema pronto em modo local. A maquina pode permanecer offline."
+            value=tr("Sistema pronto em modo local. A maquina pode permanecer offline.")
         )
         ttk.Label(self, textvariable=self.status_var, relief="sunken", anchor="w", padding=5).pack(fill="x", side="bottom")
 
@@ -912,7 +1024,7 @@ class TestProLabApp(tk.Tk):
         window.withdraw()
         self._pairing_window = window
         apply_application_icon(window)
-        window.title("Vincular aplicativo à estação")
+        window.title(tr("Vincular aplicativo à estação"))
         window.resizable(False, False)
         window.transient(self)
         window.protocol("WM_DELETE_WINDOW", lambda: self._close_pairing_window(window))
@@ -920,7 +1032,7 @@ class TestProLabApp(tk.Tk):
         content.pack(fill="both", expand=True)
         ttk.Label(
             content,
-            text="Preparando QR Code seguro...",
+            text=tr("Preparando QR Code seguro..."),
             font=("Segoe UI", 9, "bold"),
         ).pack(pady=15, padx=18)
         center_window_on_screen(window)
@@ -1434,16 +1546,20 @@ class TestProLabApp(tk.Tk):
         content.pack(fill="both", expand=True)
         ttk.Label(
             content,
-            text="Escaneie no app M231Pro",
+            text=tr("Escaneie no app M231Pro"),
             font=("Segoe UI", 10, "bold"),
         ).pack()
         qr_label = ttk.Label(content, image=qr_image)
         qr_label.image = qr_image
         qr_label.pack(pady=5)
-        ttk.Label(content, text=f"Estação: {public_station_id}", font=("Segoe UI", 8)).pack()
         ttk.Label(
             content,
-            text="Código descartável: expira em 5 minutos e funciona somente uma vez.",
+            text=tr("Estação: {station_id}").format(station_id=public_station_id),
+            font=("Segoe UI", 8),
+        ).pack()
+        ttk.Label(
+            content,
+            text=tr("Código descartável: expira em 5 minutos e funciona somente uma vez."),
             foreground="#555555",
             font=("Segoe UI", 8),
             justify="center",
@@ -1451,7 +1567,7 @@ class TestProLabApp(tk.Tk):
         ).pack(pady=(2, 0))
         ttk.Button(
             content,
-            text="Fechar",
+            text=tr("Fechar"),
             command=lambda: self._close_pairing_window(window),
         ).pack(pady=(7, 0))
         center_window_on_screen(window)
@@ -1468,8 +1584,8 @@ class TestProLabApp(tk.Tk):
         if window.winfo_exists():
             self._close_pairing_window(window)
         messagebox.showerror(
-            "Vincular app",
-            f"Não foi possível gerar o QR Code.\n\n{detail}",
+            tr("Vincular app"),
+            tr("Não foi possível gerar o QR Code.\n\n{detail}").format(detail=detail),
             parent=self,
         )
 
@@ -1477,8 +1593,8 @@ class TestProLabApp(tk.Tk):
         if window.winfo_exists():
             self._close_pairing_window(window)
             messagebox.showinfo(
-                "Vincular app",
-                "O QR Code expirou. Clique em “Controle remoto” para gerar outro.",
+                tr("Vincular app"),
+                tr("O QR Code expirou. Clique em “Controle remoto” para gerar outro."),
                 parent=self,
             )
 
@@ -1498,7 +1614,7 @@ class TestProLabApp(tk.Tk):
 
         window = tk.Toplevel(self)
         self._settings_window = window
-        window.title("Configurações do ensaio")
+        window.title(tr("Configurações do ensaio"))
         window.geometry("980x500")
         window.minsize(820, 420)
         window.transient(self)
@@ -1509,22 +1625,22 @@ class TestProLabApp(tk.Tk):
         content.pack(fill="both", expand=True)
         ttk.Label(
             content,
-            text="Parâmetros do programa, corpo de prova e aquisição de longa duração.",
+            text=tr("Parâmetros do programa, corpo de prova e aquisição de longa duração."),
             foreground="#555",
         ).pack(anchor="w", pady=(0, 8))
 
-        general = ttk.LabelFrame(content, text="Identificação e limites", padding=8)
+        general = ttk.LabelFrame(content, text=tr("Identificação e limites"), padding=8)
         general.pack(fill="x", pady=(0, 8))
         general_fields = (
-            ("Nome", self.name_var, 30),
-            ("Limite de segurança", self.limit_var, 12),
-            ("Unidade", self.force_unit_var, 7),
-            ("Posição inicial (mm)", self.initial_var, 12),
-            ("Posição mínima (mm)", self.min_position_var, 12),
-            ("Posição máxima (mm)", self.max_position_var, 12),
-            ("Ciclos", self.cycles_var, 7),
-            ("Espera retorno (s)", self.wait_before_return_var, 12),
-            ("Aquisição por deslocamento (mm)", self.acquisition_interval_var, 12),
+            (tr("Nome"), self.name_var, 30),
+            (tr("Limite de segurança"), self.limit_var, 12),
+            (tr("Unidade"), self.force_unit_var, 7),
+            (tr("Posição inicial (mm)"), self.initial_var, 12),
+            (tr("Posição mínima (mm)"), self.min_position_var, 12),
+            (tr("Posição máxima (mm)"), self.max_position_var, 12),
+            (tr("Ciclos"), self.cycles_var, 7),
+            (tr("Espera retorno (s)"), self.wait_before_return_var, 12),
+            (tr("Aquisição por deslocamento (mm)"), self.acquisition_interval_var, 12),
         )
         for column, (label, variable, width) in enumerate(general_fields):
             field = ttk.Frame(general)
@@ -1538,7 +1654,7 @@ class TestProLabApp(tk.Tk):
             label_widget = ttk.Label(
                 field,
                 text=(
-                    f"Carga-alvo ({self.force_unit_var.get()})"
+                    f"{tr('Carga-alvo')} ({self.force_unit_var.get()})"
                     if variable is self.target_force_var
                     else label
                 ),
@@ -1553,14 +1669,14 @@ class TestProLabApp(tk.Tk):
                 editor = ttk.Entry(field, textvariable=variable, width=width)
             editor.pack(anchor="w")
 
-        traction = ttk.LabelFrame(content, text="Tração, durabilidade e norma", padding=8)
+        traction = ttk.LabelFrame(content, text=tr("Tração, durabilidade e norma"), padding=8)
         traction.pack(fill="x", pady=(0, 8))
         traction_fields = (
-            ("Corpo de prova", self.specimen_type_var, 18),
-            ("Norma/procedimento", self.standard_var, 42),
-            ("Duração (h)", self.duration_h_var, 10),
-            ("Aquisição temporal (s)", self.acquisition_interval_s_var, 14),
-            ("Carga-alvo", self.target_force_var, 12),
+            (tr("Corpo de prova"), self.specimen_type_var, 18),
+            (tr("Norma/procedimento"), self.standard_var, 42),
+            (tr("Duração (h)"), self.duration_h_var, 10),
+            (tr("Aquisição temporal (s)"), self.acquisition_interval_s_var, 14),
+            (tr("Carga-alvo"), self.target_force_var, 12),
         )
         for column, (label, variable, width) in enumerate(traction_fields):
             field = ttk.Frame(traction)
@@ -1568,7 +1684,7 @@ class TestProLabApp(tk.Tk):
             label_widget = ttk.Label(
                 field,
                 text=(
-                    f"Carga-alvo ({self.force_unit_var.get()})"
+                    f"{tr('Carga-alvo')} ({self.force_unit_var.get()})"
                     if variable is self.target_force_var
                     else label
                 ),
@@ -1577,29 +1693,35 @@ class TestProLabApp(tk.Tk):
             if variable is self.target_force_var:
                 self._target_force_labels.append(label_widget)
             if variable is self.specimen_type_var:
-                editor = ttk.Combobox(field, textvariable=variable, values=SPECIMEN_TYPES, state="readonly", width=width)
+                editor = ttk.Combobox(
+                    field,
+                    textvariable=variable,
+                    values=[specimen_label(value) for value in SPECIMEN_TYPES],
+                    state="readonly",
+                    width=width,
+                )
             else:
                 editor = ttk.Entry(field, textvariable=variable, width=width)
             editor.pack(anchor="w")
 
         ttk.Checkbutton(
             traction,
-            text="Retorno automático à posição inicial após a tração",
+            text=tr("Retorno automático à posição inicial após a tração"),
             variable=self.auto_return_traction_var,
         ).grid(row=1, column=0, columnspan=len(traction_fields), sticky="w", pady=(5, 0))
 
-        profile = ttk.LabelFrame(content, text="Perfil de carga (opcional)", padding=8)
+        profile = ttk.LabelFrame(content, text=tr("Perfil de carga (opcional)"), padding=8)
         profile.pack(fill="x", pady=(0, 8))
-        ttk.Label(profile, text="JSON [{time_s, force_kn}]").pack(anchor="w")
+        ttk.Label(profile, text=tr("JSON [{time_s, force_kn}]")).pack(anchor="w")
         ttk.Entry(profile, textvariable=self.load_profile_var).pack(fill="x", expand=True, pady=(2, 0))
         actions = ttk.Frame(content)
         actions.pack(fill="x", pady=(4, 0))
         ttk.Button(
             actions,
-            text="Aplicar configurações",
+            text=tr("Aplicar configurações"),
             command=self._apply_test_settings,
         ).pack(side="right", padx=(8, 0))
-        ttk.Button(actions, text="Fechar", command=self._close_test_settings).pack(side="right")
+        ttk.Button(actions, text=tr("Fechar"), command=self._close_test_settings).pack(side="right")
 
     def _close_test_settings(self) -> None:
         window = getattr(self, "_settings_window", None)
@@ -1612,7 +1734,7 @@ class TestProLabApp(tk.Tk):
         try:
             program = self._collect_program()
         except (ValueError, TypeError) as error:
-            messagebox.showerror("Programação inválida", str(error), parent=self)
+            messagebox.showerror(tr("Programação inválida"), str(error), parent=self)
             return
 
         if self._running and self._result_program is not None:
@@ -1627,9 +1749,8 @@ class TestProLabApp(tk.Tk):
             )
             if any(getattr(current, field) != getattr(program, field) for field in structural_fields):
                 messagebox.showwarning(
-                    "Ensaio em execução",
-                    "Durante o ensaio só é possível alterar duração, intervalo e carga. "
-                    "Pare o ensaio para alterar etapas ou limites.",
+                    tr("Ensaio em execução"),
+                    tr("Durante o ensaio só é possível alterar duração, intervalo e carga. Pare o ensaio para alterar etapas ou limites."),
                     parent=self,
                 )
                 self._load_program_to_ui()
@@ -1642,11 +1763,11 @@ class TestProLabApp(tk.Tk):
         if self._running:
             self._save_checkpoint()
             self.status_var.set(
-                "Configurações aplicadas. Duração do ensaio: "
-                f"{format_duration_display(program.duration_h)}."
+                tr("Configurações aplicadas. Duração do ensaio: ")
+                + f"{format_duration_display(program.duration_h)}."
             )
         else:
-            self.status_var.set("Configurações aplicadas ao próximo ensaio.")
+            self.status_var.set(tr("Configurações aplicadas ao próximo ensaio."))
 
     def _load_program_to_ui(self) -> None:
         self.name_var.set(self.program.name)
@@ -1667,7 +1788,7 @@ class TestProLabApp(tk.Tk):
         self.acquisition_interval_var.set(
             f"{self.program.acquisition_interval_mm:g}"
         )
-        self.specimen_type_var.set(self.program.specimen_type)
+        self.specimen_type_var.set(specimen_label(self.program.specimen_type))
         self.standard_var.set(self.program.standard)
         self.duration_h_var.set(f"{self.program.duration_h:g}")
         self.acquisition_interval_s_var.set(f"{self.program.acquisition_interval_s:g}")
@@ -1691,9 +1812,12 @@ class TestProLabApp(tk.Tk):
         if "settings_summary_var" in self.__dict__:
             specimen = self.program.specimen_type or "compressao"
             self.settings_summary_var.set(
-                f"{self.program.name}  |  Corpo de prova: {specimen}  |  "
-                f"Duração: {format_duration_display(self.program.duration_h)}  |  "
-                f"Aquisição: {self.program.acquisition_interval_s:g} s"
+                tr("{name}  |  Corpo de prova: {specimen}  |  Duração: {duration}  |  Aquisição: {interval} s").format(
+                    name=self.program.name,
+                    specimen=specimen_label(specimen),
+                    duration=format_duration_display(self.program.duration_h),
+                    interval=f"{self.program.acquisition_interval_s:g}",
+                )
             )
         if "force_var" in self.__dict__:
             self.force_var.set(
@@ -1768,7 +1892,8 @@ class TestProLabApp(tk.Tk):
         # Isso fazia um novo ensaio de tração falhar com o alvo de posição
         # herdado do modelo de compressão, embora esse campo não seja usado
         # nesse tipo de ensaio.
-        if self.specimen_type_var.get() != "compressao":
+        specimen_type = specimen_key(self.specimen_type_var.get())
+        if specimen_type != "compressao":
             steps = [step for step in steps if step.action in ("tracao", "manter")]
             if not any(step.action == "tracao" for step in steps):
                 steps.append(
@@ -1795,7 +1920,7 @@ class TestProLabApp(tk.Tk):
                 self.acquisition_interval_var.get()
             ),
             steps=steps,
-            specimen_type=self.specimen_type_var.get(),
+            specimen_type=specimen_type,
             standard=self.standard_var.get().strip() or "Procedimento interno",
             duration_h=self._number(self.duration_h_var.get()),
             acquisition_interval_s=self._number(self.acquisition_interval_s_var.get()),
@@ -1834,7 +1959,7 @@ class TestProLabApp(tk.Tk):
 
         window = tk.Toplevel(self)
         self._steps_window = window
-        window.title("Etapas programadas")
+        window.title(tr("Etapas programadas"))
         window.geometry("860x500")
         window.minsize(700, 360)
         window.transient(self)
@@ -1844,7 +1969,7 @@ class TestProLabApp(tk.Tk):
         content.pack(fill="both", expand=True)
         ttk.Label(
             content,
-            text="Defina a sequência executada pelo ensaio. Clique duas vezes para editar uma etapa.",
+            text=tr("Defina a sequência executada pelo ensaio. Clique duas vezes para editar uma etapa."),
             foreground="#555",
         ).pack(fill="x", pady=(0, 8))
 
@@ -1854,11 +1979,11 @@ class TestProLabApp(tk.Tk):
         self.tree = ttk.Treeview(table, columns=columns, show="headings", height=14)
         headings = {
             "order": "#",
-            "action": "Ação",
-            "target": "Posição-alvo (mm)",
-            "speed": "Velocidade (mm/min)",
-            "duration": "Duração (s)",
-            "wait_after": "Espera após (s)",
+            "action": tr("Ação"),
+            "target": tr("Posição-alvo (mm)"),
+            "speed": tr("Velocidade (mm/min)"),
+            "duration": tr("Duração (s)"),
+            "wait_after": tr("Espera após (s)"),
         }
         widths = {
             "order": 45,
@@ -1879,12 +2004,12 @@ class TestProLabApp(tk.Tk):
 
         step_buttons = ttk.Frame(content, padding=(0, 8, 0, 0))
         step_buttons.pack(fill="x")
-        ttk.Button(step_buttons, text="+ Etapa", command=self._add_step).pack(side="left")
-        ttk.Button(step_buttons, text="Editar", command=self._edit_selected_step).pack(side="left", padx=4)
-        ttk.Button(step_buttons, text="Remover", command=self._remove_step).pack(side="left", padx=4)
+        ttk.Button(step_buttons, text=tr("+ Etapa"), command=self._add_step).pack(side="left")
+        ttk.Button(step_buttons, text=tr("Editar"), command=self._edit_selected_step).pack(side="left", padx=4)
+        ttk.Button(step_buttons, text=tr("Remover"), command=self._remove_step).pack(side="left", padx=4)
         ttk.Button(step_buttons, text="↑", width=3, command=lambda: self._move_step(-1)).pack(side="left", padx=(12, 2))
         ttk.Button(step_buttons, text="↓", width=3, command=lambda: self._move_step(1)).pack(side="left", padx=2)
-        ttk.Button(step_buttons, text="Fechar", command=self._close_steps_window).pack(side="right")
+        ttk.Button(step_buttons, text=tr("Fechar"), command=self._close_steps_window).pack(side="right")
         self._refresh_steps()
         self.tree.focus_set()
 
@@ -1898,7 +2023,7 @@ class TestProLabApp(tk.Tk):
     def _refresh_steps(self) -> None:
         self._sync_remote_recipe_from_program()
         if hasattr(self, "steps_button_var"):
-            self.steps_button_var.set(f"Etapas programadas ({len(self.program.steps)})")
+            self.steps_button_var.set(tr("Etapas programadas ({count})").format(count=len(self.program.steps)))
         if self.tree is None or not self.tree.winfo_exists():
             return
         self.tree.delete(*self.tree.get_children())
@@ -1908,11 +2033,11 @@ class TestProLabApp(tk.Tk):
                 speed = f"{step.speed_mm_min:g}"
                 duration = "—"
             elif step.action == "descompressao":
-                target = "posição inicial"
-                speed = "igual à compressão"
+                target = tr("posição inicial")
+                speed = tr("igual à compressão")
                 duration = "—"
             else:
-                target = "posição atual"
+                target = tr("posição atual")
                 speed = "—"
                 duration = f"{step.duration_s:g}"
             self.tree.insert(
@@ -1920,7 +2045,7 @@ class TestProLabApp(tk.Tk):
                 "end",
                 values=(
                     index,
-                    ACTION_LABELS[step.action],
+                tr(ACTION_LABELS[step.action]),
                     target,
                     speed,
                     duration,
@@ -1935,7 +2060,7 @@ class TestProLabApp(tk.Tk):
         self._result_program = None
         self._load_program_to_ui()
         self._draw_chart()
-        self.status_var.set(f"Modelo carregado: {program.name}.")
+        self.status_var.set(tr("Modelo carregado: {name}.").format(name=program.name))
 
     def _new_program(self) -> None:
         self._apply_template(
@@ -1943,7 +2068,7 @@ class TestProLabApp(tk.Tk):
         )
 
     def _open_program(self) -> None:
-        path = filedialog.askopenfilename(filetypes=[("Programa de ensaio", "*.json"), ("Todos", "*.*")])
+        path = filedialog.askopenfilename(filetypes=[(tr("Arquivo de ensaio"), "*.json"), (tr("Todos"), "*.*")])
         if not path:
             return
         try:
@@ -1951,20 +2076,20 @@ class TestProLabApp(tk.Tk):
             self._apply_template(program)
             LAST_IMPORTED_PROGRAM.parent.mkdir(parents=True, exist_ok=True)
             program.save(LAST_IMPORTED_PROGRAM)
-            self.status_var.set(f"Programa aberto: {Path(path).name}")
+            self.status_var.set(tr("Programa aberto: {name}").format(name=Path(path).name))
         except (OSError, ValueError, KeyError, TypeError) as error:
-            messagebox.showerror("Não foi possível abrir", str(error))
+            messagebox.showerror(tr("Não foi possível abrir"), str(error))
 
     def _save_program(self) -> None:
         try:
             program = self._collect_program()
         except (ValueError, TypeError) as error:
-            messagebox.showerror("Programação inválida", str(error))
+            messagebox.showerror(tr("Programação inválida"), str(error))
             return
-        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Programa de ensaio", "*.json")])
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[(tr("Arquivo de ensaio"), "*.json")])
         if path:
             program.save(path)
-            self.status_var.set(f"Programa salvo: {Path(path).name}")
+            self.status_var.set(tr("Programa salvo: {name}").format(name=Path(path).name))
 
     def _selected_index(self) -> int | None:
         if self.tree is None or not self.tree.winfo_exists():
@@ -1984,8 +2109,8 @@ class TestProLabApp(tk.Tk):
         index = self._selected_index()
         if index is None:
             messagebox.showinfo(
-                "Editar etapa",
-                "Selecione uma etapa.",
+                tr("Editar etapa"),
+                tr("Selecione uma etapa."),
                 parent=self._steps_window or self,
             )
             return
@@ -2017,7 +2142,7 @@ class TestProLabApp(tk.Tk):
         try:
             program = self._collect_program()
         except (ValueError, TypeError) as error:
-            messagebox.showerror("Programação inválida", str(error))
+            messagebox.showerror(tr("Programação inválida"), str(error))
             return
         if "machine" not in self.__dict__:
             self.machine = MachineController()
@@ -2035,10 +2160,15 @@ class TestProLabApp(tk.Tk):
                 (step for step in program.steps if step.action == "tracao"), None
             )
             self.machine.begin_test(
-                traction_step.speed_mm_min if traction_step is not None else None
+                traction_step.speed_mm_min
+                if (
+                    traction_step is not None
+                    and getattr(self.machine.backend, "is_physical", False)
+                )
+                else None
             )
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-            messagebox.showerror("Não foi possível iniciar", str(error))
+            messagebox.showerror(tr("Não foi possível iniciar"), str(error))
             return
         self.samples = []
         self._live_chart_sample = None
@@ -2053,6 +2183,7 @@ class TestProLabApp(tk.Tk):
         self._started_monotonic = time.monotonic()
         self._pause_started_monotonic = None
         self._current_run_started_at = datetime.now(timezone.utc).isoformat()
+        self._current_run_finished_at = ""
         self._remote_run_id = self.__dict__.get("_remote_next_run_id", "") or secrets.token_hex(16)
         self._remote_next_run_id = ""
         self._remote_run_started_at = self._current_run_started_at
@@ -2063,18 +2194,21 @@ class TestProLabApp(tk.Tk):
         self._running = True
         self._paused = False
         self._schedule_chart_refresh()
-        self.pause_button.configure(text="Pausar")
+        self.pause_button.configure(text=tr("Pausar"))
         self._save_checkpoint()
         self._update_current_run_row()
         if getattr(self.machine.backend, "is_physical", False):
             self.status_var.set(
-                f"Ensaio físico em execução via {self.machine.mode_name}; "
-                "carga e posição vêm da telemetria M231."
+                tr("Ensaio físico em execução via {mode}; carga e posição vêm da telemetria M231.").format(
+                    mode=self.machine.mode_name
+                )
             )
         else:
             self.status_var.set(
-                f"Ensaio em execução via {self.machine.mode_name}. "
-                f"Carga = {format_force(0.0, program.force_unit)} enquanto não houver sensor conectado."
+                tr("Ensaio em execução via {mode}. Carga = {force} enquanto não houver sensor conectado.").format(
+                    mode=self.machine.mode_name,
+                    force=format_force(0.0, program.force_unit),
+                )
             )
         self._advance()
 
@@ -2115,10 +2249,10 @@ class TestProLabApp(tk.Tk):
         downtime_s = max(0.0, (datetime.now(timezone.utc) - checkpoint_at).total_seconds())
         elapsed_s = float(checkpoint["elapsed_s"]) + downtime_s
         resume = messagebox.askyesno(
-            "Ensaio recuperável",
-            f"Foi encontrado um ensaio interrompido com {len(samples)} aquisições.\n"
-            f"O tempo desligado ({downtime_s:.0f} s) será somado ao ensaio.\n\n"
-            "Deseja continuar?",
+            tr("Ensaio recuperável"),
+            tr("Foi encontrado um ensaio interrompido com {count} aquisições.\nO tempo desligado ({downtime:.0f} s) será somado ao ensaio.\n\nDeseja continuar?").format(
+                count=len(samples), downtime=downtime_s
+            ),
             parent=self,
         )
         if not resume:
@@ -2147,7 +2281,12 @@ class TestProLabApp(tk.Tk):
         # comandado antes de restaurar a carga/posição do checkpoint.
         if not getattr(self.machine.backend, "is_physical", False):
             self.machine.begin_test(
-                traction_step.speed_mm_min if traction_step is not None else None
+                traction_step.speed_mm_min
+                if (
+                    traction_step is not None
+                    and getattr(self.machine.backend, "is_physical", False)
+                )
+                else None
             )
         self._engine = (
             TractionEngine(
@@ -2167,7 +2306,7 @@ class TestProLabApp(tk.Tk):
             except StopIteration:
                 self._running = False
                 self.repository.clear_checkpoint()
-                self.status_var.set("Ensaio recuperado já estava concluído.")
+                self.status_var.set(tr("Ensaio recuperado já estava concluído."))
                 return
             if candidate.time_s > last_time + 1e-9:
                 self._pending_sample = candidate
@@ -2179,10 +2318,12 @@ class TestProLabApp(tk.Tk):
         self._pause_started_monotonic = None
         self._running = True
         self._paused = False
-        self.pause_button.configure(text="Pausar")
+        self.pause_button.configure(text=tr("Pausar"))
         self._update_current_run_row()
         self.status_var.set(
-            f"Ensaio recuperado. Tempo acumulado: {elapsed_s:.1f} s; continuando aquisição."
+            tr("Ensaio recuperado. Tempo acumulado: {elapsed:.1f} s; continuando aquisição.").format(
+                elapsed=elapsed_s
+            )
         )
         self._advance()
 
@@ -2251,12 +2392,15 @@ class TestProLabApp(tk.Tk):
         self.samples = list(latest_run.samples)
         self._result_program = deepcopy(latest_run.program)
         self._current_run_started_at = latest_run.started_at
+        self._current_run_finished_at = getattr(latest_run, "ended_at", "")
         self._running = False
         self._paused = False
         self._load_program_to_ui()
         self._draw_chart()
         self.status_var.set(
-            f"Último ensaio carregado: #{latest_run.id} — {latest_run.program.name}."
+            tr("Último ensaio carregado: #{run_id} — {name}.").format(
+                run_id=latest_run.id, name=latest_run.program.name
+            )
         )
 
     def _probe_hardware(self) -> None:
@@ -2300,7 +2444,7 @@ class TestProLabApp(tk.Tk):
         if self._connection_thread is not None and self._connection_thread.is_alive():
             return
         self._connection_cancelled.clear()
-        self.status_var.set("Conectando à M231 sem bloquear a interface...")
+        self.status_var.set(tr("Conectando à M231 sem bloquear a interface..."))
 
         def worker() -> None:
             attempt = self._attempt_hardware_connection()
@@ -2347,27 +2491,29 @@ class TestProLabApp(tk.Tk):
             self.status_var.set(connection_detail)
             return False
         if result.dll_path is None:
-            self.hardware_var.set("MÁQUINA OFFLINE — DLL indisponível")
-            self.status_var.set("Falha ao conectar: a DLL D2XX compatível não foi localizada.")
+            self.hardware_var.set(tr("MÁQUINA OFFLINE — DLL indisponível"))
+            self.status_var.set(tr("Falha ao conectar: a DLL D2XX compatível não foi localizada."))
             return False
         if attempt.error is not None:
             connection_mode = "automaticamente" if automatic else "diretamente"
-            self.hardware_var.set("MÁQUINA OFFLINE — falha de conexão")
+            self.hardware_var.set(tr("MÁQUINA OFFLINE — falha de conexão"))
             self.status_var.set(
-                f"Falha ao conectar {connection_mode} com a M231: {attempt.error}"
+                tr("Falha ao conectar {mode} com a M231: {error}").format(
+                    mode=tr(connection_mode), error=attempt.error
+                )
             )
             return False
         if attempt.backend is None:
-            self.hardware_var.set("MÁQUINA OFFLINE — conexão não confirmada")
-            self.status_var.set("Falha ao conectar: a tentativa não retornou um controlador.")
+            self.hardware_var.set(tr("MÁQUINA OFFLINE — conexão não confirmada"))
+            self.status_var.set(tr("Falha ao conectar: a tentativa não retornou um controlador."))
             return False
         self.machine.set_backend(attempt.backend)
         resume_ok = self._resume_physical_checkpoint(attempt.backend)
         self._start_physical_telemetry(attempt.backend)
         self._publish_force_unit(self._selected_force_unit())
-        self.hardware_var.set("Conex\u00e3o OK")
+        self.hardware_var.set(tr("Conex\u00e3o OK"))
         if resume_ok:
-            self.status_var.set("Conex\u00e3o OK")
+            self.status_var.set(tr("Conex\u00e3o OK"))
         return True
 
     def _connect_hardware(self, automatic: bool = False) -> bool:
@@ -2427,34 +2573,38 @@ class TestProLabApp(tk.Tk):
 
     def _manual_jog(self, direction: int) -> None:
         if self._running:
-            messagebox.showwarning("Controle manual", "Pare o ensaio antes do movimento manual.")
+            messagebox.showwarning(tr("Controle manual"), tr("Pare o ensaio antes do movimento manual."))
             return
         try:
             self.machine.jog(direction, self._manual_speed())
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-            messagebox.showerror("Controle manual", str(error))
+            messagebox.showerror(tr("Controle manual"), str(error))
             return
         state = MachineState.JOG_UP if direction > 0 else MachineState.JOG_DOWN
         self._set_manual_motion_indicator(state)
         movement = "SUBINDO" if direction > 0 else "DESCENDO"
-        self.status_var.set(f"Máquina {movement}. Use Parar para interromper.")
+        self.status_var.set(
+            tr("Máquina {movement}. Use Parar para interromper.").format(
+                movement=tr(movement)
+            )
+        )
 
     def _manual_stop(self) -> None:
         self.machine.stop()
         self._return_direction = 0
         self._set_manual_motion_indicator(MachineState.STOPPED)
-        self.status_var.set("Movimento manual parado.")
+        self.status_var.set(tr("Movimento manual parado."))
 
     def _return_position(self) -> None:
         if self._running:
-            messagebox.showwarning("Retornar posição", "Pare o ensaio antes de retornar a posição.")
+            messagebox.showwarning(tr("Retornar posição"), tr("Pare o ensaio antes de retornar a posição."))
             return
         try:
             target_position = self._number(self.initial_var.get())
             return_speed = self._manual_speed()
             self.machine.return_position(target_position, return_speed)
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-            messagebox.showerror("Retornar posição", str(error))
+            messagebox.showerror(tr("Retornar posição"), str(error))
             return
         current_position = self.__dict__.get("_last_machine_position")
         if current_position is not None:
@@ -2464,7 +2614,9 @@ class TestProLabApp(tk.Tk):
             )
             self._set_manual_motion_indicator(MachineState.RETURNING)
         self.status_var.set(
-            f"Retornando para {target_position:g} mm a {return_speed:g} mm/min."
+            tr("Retornando para {position:g} mm a {speed:g} mm/min.").format(
+                position=target_position, speed=return_speed
+            )
         )
 
     def _set_manual_motion_indicator(self, state: MachineState) -> None:
@@ -2484,28 +2636,28 @@ class TestProLabApp(tk.Tk):
             direction = self._return_direction
 
         self.up_button.configure(
-            text="▲  SUBINDO..." if direction > 0 else "▲  SUBIR",
+            text=tr("▲  SUBINDO...") if direction > 0 else tr("▲  SUBIR"),
             style="MovementUpActive.TButton" if direction > 0 else "Movement.TButton",
         )
         self.down_button.configure(
-            text="▼  DESCENDO..." if direction < 0 else "▼  DESCER",
+            text=tr("▼  DESCENDO...") if direction < 0 else tr("▼  DESCER"),
             style="MovementDownActive.TButton" if direction < 0 else "Movement.TButton",
         )
         self.manual_stop_button.configure(
-            text="■  PARAR AGORA" if direction else "■  PARAR",
+            text=tr("■  PARAR AGORA") if direction else tr("■  PARAR"),
             style="MovementStopActive.TButton" if direction else "MovementStop.TButton",
         )
 
     def _zero_position(self) -> None:
         if self._running:
-            messagebox.showwarning("Zerar posição", "Pare o ensaio antes de zerar.")
+            messagebox.showwarning(tr("Zerar posição"), tr("Pare o ensaio antes de zerar."))
             return
         self.machine.zero_position()
-        self.status_var.set("Posição zerada.")
+        self.status_var.set(tr("Posição zerada."))
 
     def _zero_force(self) -> None:
         self.machine.zero_force()
-        self.status_var.set("Carga zerada.")
+        self.status_var.set(tr("Carga zerada."))
 
     def _poll_machine(self) -> None:
         try:
@@ -2528,8 +2680,8 @@ class TestProLabApp(tk.Tk):
             else:
                 telemetry = self.machine.telemetry()
         except (OSError, RuntimeError, TimeoutError) as error:
-            self.hardware_var.set("MÁQUINA OFFLINE — falha de comunicação")
-            self.machine_state_var.set("Falha de comunicação")
+            self.hardware_var.set(tr("MÁQUINA OFFLINE — falha de comunicação"))
+            self.machine_state_var.set(tr("Falha de comunicação"))
             if getattr(self.machine.backend, "is_physical", False):
                 self._stop_physical_telemetry()
                 was_running = getattr(self, "_running", False)
@@ -2549,7 +2701,9 @@ class TestProLabApp(tk.Tk):
                     pass
                 self.machine.backend = LocalMachineBackend()
                 self.status_var.set(
-                    f"Conexão perdida: {error}. Aguardando a máquina para reconectar automaticamente."
+                    tr("Conexão perdida: {error}. Aguardando a máquina para reconectar automaticamente.").format(
+                        error=error
+                    )
                 )
                 self._schedule_auto_connect(0)
             else:
@@ -2590,11 +2744,10 @@ class TestProLabApp(tk.Tk):
             self._paused = True
             self._pause_started_monotonic = time.monotonic()
             self.machine.pause()
-            self.pause_button.configure(text="Continuar")
-            self.stage_var.set("PAUSADO — POSSÍVEL RUPTURA DO PINO")
+            self.pause_button.configure(text=tr("Continuar"))
+            self.stage_var.set(tr("PAUSADO — POSSÍVEL RUPTURA DO PINO"))
             self.status_var.set(
-                "Queda brusca de carga detectada; ensaio pausado. "
-                "Reposicione a máquina e pressione Continuar para testar os pinos restantes."
+                tr("Queda brusca de carga detectada; ensaio pausado. Reposicione a máquina e pressione Continuar para testar os pinos restantes.")
             )
             self._save_checkpoint()
             self.after(100, self._poll_machine)
@@ -2606,36 +2759,36 @@ class TestProLabApp(tk.Tk):
             f"{telemetry.displacement_mm:.2f} mm".replace(".", ",")
         )
         state_labels = {
-            MachineState.IDLE: "Pronta em modo local",
-            MachineState.JOG_UP: "Máquina SUBINDO",
-            MachineState.JOG_DOWN: "Máquina DESCENDO",
-            MachineState.RETURNING: "Retornando posição",
-            MachineState.RUNNING: "Ensaio em execução",
-            MachineState.PAUSED: "Ensaio pausado",
-            MachineState.STOPPED: "Parada",
-            MachineState.ALARM: f"ALARME: {telemetry.alarm}",
-            MachineState.OFFLINE: "Máquina offline",
+            MachineState.IDLE: tr("Pronta em modo local"),
+            MachineState.JOG_UP: tr("Máquina SUBINDO"),
+            MachineState.JOG_DOWN: tr("Máquina DESCENDO"),
+            MachineState.RETURNING: tr("Retornando posição"),
+            MachineState.RUNNING: tr("Ensaio em execução"),
+            MachineState.PAUSED: tr("Ensaio pausado"),
+            MachineState.STOPPED: tr("Parada"),
+            MachineState.ALARM: f"{tr('ALARME')}: {telemetry.alarm}",
+            MachineState.OFFLINE: tr("Máquina offline"),
         }
         self.machine_state_var.set(state_labels[telemetry.state])
         if telemetry.state != previous_state:
             status_messages = {
                 MachineState.IDLE: (
-                    "Máquina pronta e parada."
+                    tr("Máquina pronta e parada.")
                     if telemetry.hardware_connected
-                    else "Máquina virtual pronta em modo local."
+                    else tr("Máquina virtual pronta em modo local.")
                 ),
-                MachineState.JOG_UP: "Máquina SUBINDO.",
-                MachineState.JOG_DOWN: "Máquina DESCENDO.",
-                MachineState.RETURNING: "Máquina retornando para a posição inicial.",
-                MachineState.RUNNING: "Ensaio em execução.",
-                MachineState.PAUSED: "Máquina pausada.",
+                MachineState.JOG_UP: tr("Máquina SUBINDO."),
+                MachineState.JOG_DOWN: tr("Máquina DESCENDO."),
+                MachineState.RETURNING: tr("Máquina retornando para a posição inicial."),
+                MachineState.RUNNING: tr("Ensaio em execução."),
+                MachineState.PAUSED: tr("Máquina pausada."),
                 MachineState.STOPPED: (
                     f"Máquina PARADA — {telemetry.alarm}."
                     if telemetry.alarm
-                    else "Máquina PARADA."
+                    else tr("Máquina PARADA.")
                 ),
-                MachineState.ALARM: f"ALARME — {telemetry.alarm}",
-                MachineState.OFFLINE: "Máquina offline.",
+                MachineState.ALARM: f"{tr('ALARME')} — {telemetry.alarm}",
+                MachineState.OFFLINE: tr("Máquina offline."),
             }
             self.status_var.set(status_messages[telemetry.state])
         if telemetry.state == MachineState.ALARM and getattr(self, "_running", False):
@@ -2644,8 +2797,8 @@ class TestProLabApp(tk.Tk):
             self._sample_iter = None
             self._pending_sample = None
             self._mark_remote_run_finished("faulted")
-            self.stage_var.set("PARADA DE SEGURANÇA")
-            self.status_var.set(f"Ensaio físico interrompido: {telemetry.alarm}")
+            self.stage_var.set(tr("PARADA DE SEGURANÇA"))
+            self.status_var.set(tr("Ensaio físico interrompido: {alarm}").format(alarm=telemetry.alarm))
             if self.samples:
                 self._persist_result("alarme")
         self.after(100, self._poll_machine)
@@ -2714,15 +2867,14 @@ class TestProLabApp(tk.Tk):
         """Remove instancias antigas do produto e encerra esta janela."""
         if self._running:
             messagebox.showwarning(
-                "Ensaio em andamento",
-                "Pare o ensaio antes de encerrar os processos do M231Pro.",
+                tr("Ensaio em andamento"),
+                tr("Pare o ensaio antes de encerrar os processos do M231Pro."),
                 parent=self,
             )
             return
         if not messagebox.askyesno(
-            "Encerrar processos",
-            "Isso encerrara outras instancias do M231Pro encontradas nesta maquina "
-            "e fechara esta janela. Deseja continuar?",
+            tr("Encerrar processos"),
+            tr("Isso encerrara outras instancias do M231Pro encontradas nesta maquina e fechara esta janela. Deseja continuar?"),
             parent=self,
         ):
             return
@@ -2730,13 +2882,15 @@ class TestProLabApp(tk.Tk):
             terminated = terminate_other_m231pro_processes()
         except (OSError, RuntimeError, ValueError) as error:
             messagebox.showerror(
-                "Falha ao encerrar processos",
-                f"Nao foi possivel concluir a limpeza dos processos:\n{error}",
+                tr("Falha ao encerrar processos"),
+                tr("Nao foi possivel concluir a limpeza dos processos:\n{error}").format(error=error),
                 parent=self,
             )
             return
         self.status_var.set(
-            f"{len(terminated)} instancia(s) antiga(s) encerrada(s). Fechando..."
+            tr("{count} instancia(s) antiga(s) encerrada(s). Fechando...").format(
+                count=len(terminated)
+            )
         )
         self.after(150, self._close_app)
 
@@ -2756,13 +2910,15 @@ class TestProLabApp(tk.Tk):
             self._running = False
             self.machine.complete()
             self._mark_remote_run_finished("completed")
-            self.stage_var.set("Ensaio concluído")
+            self.stage_var.set(tr("Ensaio concluído"))
             self._draw_chart()
             run_id = self._persist_result("concluído")
             self.status_var.set(
-                f"Simulação concluída: {len(self.samples)} aquisições disponíveis "
-                f"para exportação (intervalo de {self.program.acquisition_interval_mm:g} mm). "
-                f"Execução #{run_id} salva no histórico."
+                tr("Simulação concluída: {count} aquisições disponíveis para exportação (intervalo de {interval} mm). Execução #{run_id} salva no histórico.").format(
+                    count=len(self.samples),
+                    interval=f"{self.program.acquisition_interval_mm:g}",
+                    run_id=run_id,
+                )
             )
             return
         delay_ms = remaining_delay_ms(
@@ -2824,11 +2980,12 @@ class TestProLabApp(tk.Tk):
             self._running = False
             self.machine.emergency_stop("Limite de carga excedido")
             self._mark_remote_run_finished("faulted")
-            self.stage_var.set("PARADA DE SEGURANÇA")
+            self.stage_var.set(tr("PARADA DE SEGURANÇA"))
             self.status_var.set(
-                f"Ensaio interrompido: carga {format_force(sample.force_kn, force_unit)} "
-                f"ultrapassou o limite de "
-                f"{format_force(self.program.force_limit_kn, force_unit)}."
+                tr("Ensaio interrompido: carga {current} ultrapassou o limite de {limit}.").format(
+                    current=format_force(sample.force_kn, force_unit),
+                    limit=format_force(self.program.force_limit_kn, force_unit),
+                )
             )
             self._draw_chart()
             self._persist_result("alarme")
@@ -2849,10 +3006,11 @@ class TestProLabApp(tk.Tk):
             self._mark_remote_run_finished("completed")
             self._draw_chart()
             run_id = self._persist_result("concluído")
-            self.stage_var.set("Ensaio concluído · retornando à posição inicial")
+            self.stage_var.set(tr("Ensaio concluído · retornando à posição inicial"))
             self.status_var.set(
-                f"Ensaio concluído em {sample.time_s:.2f} s; "
-                f"retorno comandado pela velocidade configurada. Execução #{run_id} salva no histórico."
+                tr("Ensaio concluído em {time:.2f} s; retorno comandado pela velocidade configurada. Execução #{run_id} salva no histórico.").format(
+                    time=sample.time_s, run_id=run_id
+                )
             )
             return
         self.after(1, self._advance)
@@ -2896,9 +3054,9 @@ class TestProLabApp(tk.Tk):
             self._started_monotonic += now - self._pause_started_monotonic
             self._pause_started_monotonic = None
             self.machine.resume()
-        self.pause_button.configure(text="Continuar" if self._paused else "Pausar")
+        self.pause_button.configure(text=tr("Continuar" if self._paused else "Pausar"))
         self._update_current_run_row()
-        self.status_var.set("Simulação pausada." if self._paused else "Simulação retomada.")
+        self.status_var.set(tr("Simulação pausada.") if self._paused else tr("Simulação retomada."))
 
     def _stop(self) -> None:
         was_running = getattr(self, "_running", False)
@@ -2915,8 +3073,8 @@ class TestProLabApp(tk.Tk):
         if hasattr(self, "machine"):
             self.machine.stop()
         if hasattr(self, "stage_var"):
-            self.stage_var.set("Parado")
-            self.status_var.set("Execução parada pela operação.")
+            self.stage_var.set(tr("Parado"))
+            self.status_var.set(tr("Execução parada pela operação."))
         if was_running and self.samples:
             self._mark_remote_run_finished("cancelled")
             self._persist_result("interrompido")
@@ -2927,11 +3085,17 @@ class TestProLabApp(tk.Tk):
         if "repository" not in self.__dict__ or self._result_program is None:
             return 0
         mode = self.machine.mode_name
+        started_at = self._current_run_started_at or datetime.now(timezone.utc).isoformat()
+        finished_at = self.__dict__.get("_current_run_finished_at", "") or datetime.now(timezone.utc).isoformat()
+        self._current_run_started_at = started_at
+        self._current_run_finished_at = finished_at
         run_id = self.repository.save_run(
             self._result_program,
             self.samples,
             mode,
             status,
+            started_at=started_at,
+            ended_at=finished_at,
         )
         clear_checkpoint = getattr(self.repository, "clear_checkpoint", None)
         if callable(clear_checkpoint):
@@ -2941,10 +3105,8 @@ class TestProLabApp(tk.Tk):
             0,
             {
                 "id": run_id,
-                "started_at": (
-                    self._current_run_started_at
-                    or datetime.now(timezone.utc).isoformat()
-                ),
+                "started_at": started_at,
+                "ended_at": finished_at,
                 "program_name": self._result_program.name,
                 "mode": mode,
                 "status": status,
@@ -2968,7 +3130,7 @@ class TestProLabApp(tk.Tk):
         status = "pausado" if self._paused else "em execução"
         return (
             "Atual",
-            started_at[:19].replace("T", " "),
+            format_local_datetime(started_at),
             program.name,
             self._display_run_mode(self.machine.mode_name),
             status,
@@ -3050,7 +3212,7 @@ class TestProLabApp(tk.Tk):
                 text="☐",
                 values=(
                     run["id"],
-                    str(run["started_at"])[:19].replace("T", " "),
+                    format_local_datetime(run["started_at"]),
                     run["program_name"],
                     self._display_run_mode(run["mode"]),
                     run["status"],
@@ -3078,8 +3240,8 @@ class TestProLabApp(tk.Tk):
         selected_items = tuple(target.selection())
         if not selected_items:
             messagebox.showinfo(
-                "Excluir ensaios",
-                "Marque um ou mais ensaios na lista.",
+                tr("Excluir ensaios"),
+                tr("Marque um ou mais ensaios na lista."),
                 parent=parent,
             )
             return False
@@ -3101,40 +3263,23 @@ class TestProLabApp(tk.Tk):
         if permanent:
             if len(stored_runs) == 1:
                 _, run_id, run_name = stored_runs[0]
-                question = f"Excluir definitivamente o ensaio #{run_id} — {run_name}?"
-                title = "Excluir ensaio do histórico"
+                question = tr("Excluir definitivamente o ensaio #{run_id} — {name}?").format(run_id=run_id, name=run_name)
+                title = tr("Excluir ensaio do histórico")
             else:
-                question = (
-                    f"Excluir definitivamente os {len(stored_runs)} ensaios "
-                    "selecionados do histórico?"
-                )
-                title = "Excluir ensaios do histórico"
+                question = tr("Excluir definitivamente os {count} ensaios selecionados do histórico?").format(count=len(stored_runs))
+                title = tr("Excluir ensaios do histórico")
         elif includes_current and stored_runs:
-            question = (
-                "O ensaio atual será parado e seus dados adquiridos serão descartados.\n\n"
-                f"Também serão removidos da tela {len(stored_runs)} ensaio(s) "
-                "desta sessão. Os ensaios já concluídos continuarão no "
-                "histórico permanente. Continuar?"
-            )
-            title = "Remover ensaios da sessão"
+            question = tr("O ensaio atual será parado e seus dados adquiridos serão descartados.\n\nTambém serão removidos da tela {count} ensaio(s) desta sessão. Os ensaios já concluídos continuarão no histórico permanente. Continuar?").format(count=len(stored_runs))
+            title = tr("Remover ensaios da sessão")
         elif includes_current:
-            question = (
-                "O ensaio está em execução. Deseja pará-lo e descartar "
-                "os dados adquiridos desta execução?"
-            )
-            title = "Descartar ensaio atual"
+            question = tr("O ensaio está em execução. Deseja pará-lo e descartar os dados adquiridos desta execução?")
+            title = tr("Descartar ensaio atual")
         elif len(stored_runs) == 1:
-            question = (
-                "Remover este ensaio da lista da sessão?\n\n"
-                "Ele continuará salvo no histórico permanente."
-            )
-            title = "Remover da sessão"
+            question = tr("Remover este ensaio da lista da sessão?\n\nEle continuará salvo no histórico permanente.")
+            title = tr("Remover da sessão")
         else:
-            question = (
-                f"Remover os {len(stored_runs)} ensaios selecionados da lista "
-                "desta sessão?\n\nEles continuarão salvos no histórico permanente."
-            )
-            title = "Remover da sessão"
+            question = tr("Remover os {count} ensaios selecionados da lista desta sessão?\n\nEles continuarão salvos no histórico permanente.").format(count=len(stored_runs))
+            title = tr("Remover da sessão")
         if not messagebox.askyesno(title, question, parent=parent):
             return False
 
@@ -3144,8 +3289,8 @@ class TestProLabApp(tk.Tk):
                 self.machine.stop()
             except (OSError, RuntimeError, TimeoutError) as error:
                 messagebox.showerror(
-                    "Excluir ensaio atual",
-                    f"Não foi possível parar a máquina com segurança:\n{error}",
+                    tr("Excluir ensaio atual"),
+                    tr("Não foi possível parar a máquina com segurança:\n{error}").format(error=error),
                     parent=parent,
                 )
                 return False
@@ -3156,7 +3301,7 @@ class TestProLabApp(tk.Tk):
             self._pause_started_monotonic = None
             self.samples = []
             self._result_program = None
-            self.stage_var.set("Aguardando")
+            self.stage_var.set(tr("Aguardando"))
             self.time_var.set("0,00 s")
             self._draw_chart()
             deleted_count += 1
@@ -3189,22 +3334,22 @@ class TestProLabApp(tk.Tk):
         if missing_ids:
             missing_text = ", ".join(f"#{run_id}" for run_id in missing_ids)
             messagebox.showerror(
-                "Excluir ensaios",
-                f"Não foi possível encontrar: {missing_text}.",
+                tr("Excluir ensaios"),
+                tr("Não foi possível encontrar: {items}.").format(items=missing_text),
                 parent=parent,
             )
         if deleted_count:
             if deleted_count == 1:
                 status = (
-                    "1 ensaio foi excluído do histórico permanente."
+                    tr("1 ensaio foi excluído do histórico permanente.")
                     if permanent
-                    else "1 ensaio foi removido da lista desta sessão."
+                    else tr("1 ensaio foi removido da lista desta sessão.")
                 )
             else:
                 status = (
-                    f"{deleted_count} ensaios foram excluídos do histórico permanente."
+                    tr("{count} ensaios foram excluídos do histórico permanente.").format(count=deleted_count)
                     if permanent
-                    else f"{deleted_count} ensaios foram removidos da lista desta sessão."
+                    else tr("{count} ensaios foram removidos da lista desta sessão.").format(count=deleted_count)
                 )
             self.status_var.set(status)
         return deleted_count > 0
@@ -3212,10 +3357,10 @@ class TestProLabApp(tk.Tk):
     def _save_run_report(self, run, parent: tk.Misc) -> bool:
         path = filedialog.asksaveasfilename(
             parent=parent,
-            title="Salvar relatório do ensaio",
+            title=tr("Salvar relatório do ensaio"),
             initialfile=report_filename(run),
             defaultextension=".pdf",
-            filetypes=[("Relatório PDF", "*.pdf")],
+            filetypes=[(tr("Relatório PDF"), "*.pdf")],
         )
         if not path:
             return False
@@ -3223,65 +3368,70 @@ class TestProLabApp(tk.Tk):
             generate_run_report_pdf(path, run)
         except OSError as error:
             messagebox.showerror(
-                "Salvar relatório",
-                f"Não foi possível salvar o relatório:\n{error}",
+                tr("Salvar relatório"),
+                tr("Não foi possível salvar o relatório:\n{error}").format(error=error),
                 parent=parent,
             )
             return False
-        self.status_var.set(f"Relatório #{run.id} gerado: {Path(path).name}")
+        self.status_var.set(tr("Relatório #{run_id} gerado: {name}").format(run_id=run.id, name=Path(path).name))
         messagebox.showinfo(
-            "Relatório salvo",
-            f"O relatório do ensaio #{run.id} foi salvo com sucesso.",
+            tr("Relatório salvo"),
+            tr("O relatório do ensaio #{run_id} foi salvo com sucesso.").format(run_id=run.id),
             parent=parent,
         )
         return True
 
     def _print_run_report(self, run, parent: tk.Misc) -> bool:
         """Salva o relatório em PDF e o envia para a impressora do Windows."""
-        path = filedialog.asksaveasfilename(
-            parent=parent,
-            title="Salvar PDF para imprimir",
-            initialfile=report_filename(run),
-            defaultextension=".pdf",
-            filetypes=[("Relatório PDF", "*.pdf")],
-        )
-        if not path:
-            return False
         try:
-            generate_run_report_pdf(path, run)
+            descriptor, path = tempfile.mkstemp(
+                prefix=f"m231pro-print-{run.id}-",
+                suffix=".pdf",
+            )
+            os.close(descriptor)
         except OSError as error:
             messagebox.showerror(
-                "Salvar relatório",
-                f"Não foi possível salvar o relatório:\n{error}",
+                tr("Imprimir relatório"),
+                tr("Não foi possível preparar a impressão:\n{error}").format(error=error),
                 parent=parent,
             )
             return False
 
         try:
+            generate_run_report_pdf(path, run)
             os.startfile(path, "print")
         except (AttributeError, OSError) as error:
-            self.status_var.set(f"Relatório #{run.id} salvo: {Path(path).name}")
+            self._remove_temporary_report(path)
             messagebox.showerror(
-                "Imprimir relatÃ³rio",
-                f"O PDF foi salvo, mas não foi possível iniciar a impressão:\n{error}",
+                tr("Imprimir relatório"),
+                tr("Não foi possível iniciar a impressão:\n{error}").format(error=error),
                 parent=parent,
             )
             return False
 
-        self.status_var.set(
-            f"Relatório #{run.id} salvo e enviado para impressão: {Path(path).name}"
-        )
+        if parent is not None:
+            parent.after(60_000, self._remove_temporary_report, path)
+        self.status_var.set(tr("Relatório #{run_id} enviado para impressão.").format(run_id=run.id))
         messagebox.showinfo(
-            "Impressão iniciada",
-            f"O PDF do ensaio #{run.id} foi salvo e enviado para a impressora padrão.",
+            tr("Impressão iniciada"),
+            tr("O relatório do ensaio #{run_id} foi enviado para a impressora padrão.").format(run_id=run.id),
             parent=parent,
         )
         return True
 
+    @staticmethod
+    def _remove_temporary_report(path: str) -> None:
+        try:
+            Path(path).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
     def _show_run_report_preview(self, run, parent: tk.Misc) -> None:
         pages = report_preview_pages(run)
         preview = tk.Toplevel(parent)
-        preview.title(f"Prévia do relatório PDF - ensaio #{run.id}")
+        preview.title(tr("Prévia do relatório PDF - ensaio #{run_id}").format(run_id=run.id))
         preview.geometry("980x720")
         preview.minsize(720, 520)
         preview.transient(parent)
@@ -3291,7 +3441,7 @@ class TestProLabApp(tk.Tk):
         toolbar.pack(fill="x")
         ttk.Label(
             toolbar,
-            text=f"Relatório #{run.id} — {run.program.name}",
+            text=tr("Relatório #{run_id} — {name}").format(run_id=run.id, name=run.program.name),
             font=("Segoe UI", 10, "bold"),
         ).pack(side="left")
 
@@ -3302,24 +3452,26 @@ class TestProLabApp(tk.Tk):
 
         navigation = ttk.Frame(preview, padding=(10, 8))
         navigation.pack(fill="x")
-        previous_button = ttk.Button(navigation, text="◀ Anterior")
+        previous_button = ttk.Button(navigation, text="◀ " + tr("Anterior"))
         previous_button.pack(side="left")
         ttk.Label(navigation, textvariable=page_label).pack(side="left", padx=12)
-        next_button = ttk.Button(navigation, text="Próxima ▶")
+        next_button = ttk.Button(navigation, text=tr("Próxima ▶"))
         next_button.pack(side="left")
         ttk.Button(
             navigation,
-            text="Salvar PDF...",
+            text=tr("Salvar PDF..."),
             command=lambda: self._save_run_report(run, preview),
         ).pack(side="right")
         ttk.Button(
             navigation,
-            text="Imprimir diretamente",
+            text="\N{PRINTER}",
+            style="Print.TButton",
+            width=3,
             command=lambda: self._print_run_report(run, preview),
         ).pack(side="right", padx=(0, 8))
         ttk.Button(
             navigation,
-            text="Fechar",
+            text=tr("Fechar"),
             command=preview.destroy,
         ).pack(side="right", padx=(0, 8))
 
@@ -3342,22 +3494,22 @@ class TestProLabApp(tk.Tk):
 
     def _show_history(self) -> None:
         window = tk.Toplevel(self)
-        window.title("Histórico permanente e relatórios de ensaios")
+        window.title(tr("Histórico permanente e relatórios de ensaios"))
         window.geometry("900x430")
         columns = ("id", "date", "name", "mode", "status", "samples")
         tree = ttk.Treeview(
             window, columns=columns, show="tree headings", selectmode="extended"
         )
-        tree.heading("#0", text="Sel.", anchor="center")
+        tree.heading("#0", text=tr("Sel."), anchor="center")
         tree.column("#0", width=46, minwidth=46, stretch=False, anchor="center")
         self._enable_run_checkboxes(tree)
         headings = {
             "id": "#",
-            "date": "Data UTC",
-            "name": "Ensaio",
-            "mode": "Modo",
-            "status": "Estado",
-            "samples": "Aquisições",
+            "date": tr("Data local"),
+            "name": tr("Ensaio"),
+            "mode": tr("Modo"),
+            "status": tr("Estado"),
+            "samples": tr("Aquisições"),
         }
         for column in columns:
             tree.heading(column, text=headings[column], anchor="center")
@@ -3375,7 +3527,7 @@ class TestProLabApp(tk.Tk):
                 text="☐",
                 values=(
                     run["id"],
-                    str(run["started_at"])[:19].replace("T", " "),
+                    format_local_datetime(run["started_at"]),
                     run["program_name"],
                     self._display_run_mode(run["mode"]),
                     run["status"],
@@ -3394,7 +3546,7 @@ class TestProLabApp(tk.Tk):
         controls.pack(fill="x")
         ttk.Label(
             controls,
-            text="Marque vários para excluir; PDF e CSV usam o ensaio em foco.",
+            text=tr("Marque vários para excluir; PDF e CSV usam o ensaio em foco."),
             foreground="#555",
         ).pack(side="left")
 
@@ -3402,8 +3554,8 @@ class TestProLabApp(tk.Tk):
             selection = tree.selection()
             if not selection:
                 messagebox.showinfo(
-                    "Histórico",
-                    "Selecione um ensaio na lista.",
+                    tr("Histórico"),
+                    tr("Selecione um ensaio na lista."),
                     parent=window,
                 )
                 return None
@@ -3413,8 +3565,8 @@ class TestProLabApp(tk.Tk):
             run = self.repository.get_run(run_id)
             if run is None:
                 messagebox.showerror(
-                    "Histórico",
-                    "O ensaio selecionado não foi encontrado.",
+                    tr("Histórico"),
+                    tr("O ensaio selecionado não foi encontrado."),
                     parent=window,
                 )
             return run
@@ -3431,10 +3583,10 @@ class TestProLabApp(tk.Tk):
                 return
             path = filedialog.asksaveasfilename(
                 parent=window,
-                title="Exportar aquisições do ensaio",
+                title=tr("Exportar aquisições do ensaio"),
                 initialfile=f"ensaio-{run.id:04d}.csv",
                 defaultextension=".csv",
-                filetypes=[("Arquivo CSV", "*.csv")],
+                filetypes=[(tr("Arquivo CSV"), "*.csv")],
             )
             if not path:
                 return
@@ -3442,26 +3594,26 @@ class TestProLabApp(tk.Tk):
                 write_results_csv(path, run.samples, run.program)
             except OSError as error:
                 messagebox.showerror(
-                    "Exportar CSV",
-                    f"Não foi possível salvar o arquivo:\n{error}",
+                    tr("Exportar CSV"),
+                    tr("Não foi possível salvar o arquivo:\n{error}").format(error=error),
                     parent=window,
                 )
                 return
-            self.status_var.set(f"CSV do ensaio #{run.id} exportado: {Path(path).name}")
+            self.status_var.set(tr("CSV do ensaio #{run_id} exportado: {name}").format(run_id=run.id, name=Path(path).name))
 
         ttk.Button(
             controls,
-            text="Visualizar relatório PDF",
+            text=tr("Visualizar relatório PDF"),
             command=preview_report,
         ).pack(side="right", padx=(6, 0))
         ttk.Button(
             controls,
-            text="Exportar CSV selecionado",
+            text=tr("Exportar CSV selecionado"),
             command=export_historical_csv,
         ).pack(side="right")
         ttk.Button(
             controls,
-            text="Excluir definitivamente",
+            text=tr("Excluir definitivamente"),
             style="Danger.TButton",
             command=lambda: self._delete_selected_run(
                 tree, window, permanent=True
@@ -3500,23 +3652,24 @@ class TestProLabApp(tk.Tk):
             canvas.create_text(
                 8,
                 12,
-                text=f"Tração ({result_program.force_unit})" if is_traction else "Compressão (mm)",
+                text=(tr("Tração ({unit})").format(unit=result_program.force_unit)
+                      if is_traction else tr("Compressão (mm)")),
                 anchor="nw",
                 fill="#0066cc",
             )
             if not is_traction:
-                canvas.create_text(width - 8, 12, text="Retorno (mm)", anchor="ne", fill="#d76500")
+                canvas.create_text(width - 8, 12, text=tr("Retorno (mm)"), anchor="ne", fill="#d76500")
             canvas.create_text(
                 (plot_left + plot_right) / 2,
                 height - 6,
-                text="Tempo (s)",
+                text=tr("Tempo (s)"),
                 anchor="s",
                 fill="#555",
             )
             canvas.create_text(
                 width / 2,
                 height / 2,
-                text="Execute uma simulação para visualizar as aquisições",
+                text=tr("Execute uma simulação para visualizar as aquisições"),
                 fill="#888",
             )
             return
@@ -3616,21 +3769,21 @@ class TestProLabApp(tk.Tk):
         canvas.create_text(
             8,
             12,
-            text=f"Tração ({force_unit})" if is_traction else "Compressão (mm)",
+            text=tr("Tração ({unit})").format(unit=force_unit) if is_traction else tr("Compressão (mm)"),
             anchor="nw",
             fill="#0066cc",
         )
         canvas.create_text(
             width - 8,
             12,
-            text="Retorno (mm)" if not is_traction else "Retorno",
+            text=tr("Retorno (mm)") if not is_traction else tr("Retorno"),
             anchor="ne",
             fill="#d76500",
         )
         canvas.create_text(
             (plot_left + plot_right) / 2,
             height - 6,
-            text="Tempo (s)",
+            text=tr("Tempo (s)"),
             anchor="s",
             fill="#555",
         )
@@ -3692,10 +3845,10 @@ class TestProLabApp(tk.Tk):
             width / 2,
             12,
             text=(
-                f"{len(chart_samples)} aquisições · " + (
-                    f"intervalo {result_program.acquisition_interval_s:g} s"
+                tr("{count} aquisições · ").format(count=len(chart_samples)) + (
+                    tr("intervalo {interval} s").format(interval=f"{result_program.acquisition_interval_s:g}")
                     if is_traction
-                    else f"intervalo {result_program.acquisition_interval_mm:g} mm"
+                    else tr("intervalo {interval} mm").format(interval=f"{result_program.acquisition_interval_mm:g}")
                 )
             ),
             anchor="n",
@@ -3711,41 +3864,43 @@ class TestProLabApp(tk.Tk):
 
     def _export_csv(self) -> None:
         if not self.samples:
-            messagebox.showinfo("Exportar CSV", "Execute uma simulação antes de exportar.")
+            messagebox.showinfo(tr("Exportar CSV"), tr("Execute uma simulação antes de exportar."))
             return
         if self._running:
             messagebox.showinfo(
-                "Exportar CSV", "Aguarde o término ou pare a simulação antes de exportar."
+                tr("Exportar CSV"), tr("Aguarde o término ou pare a simulação antes de exportar.")
             )
             return
         try:
             current_program = self._collect_program()
         except (ValueError, TypeError) as error:
-            messagebox.showerror("Programação inválida", str(error))
+            messagebox.showerror(tr("Programação inválida"), str(error))
             return
         if self._result_program is None or current_program != self._result_program:
             messagebox.showwarning(
-                "Resultado desatualizado",
-                "A programação foi alterada depois da simulação. "
-                "Execute o ensaio novamente para gerar um CSV compatível com os valores atuais.",
+                tr("Resultado desatualizado"),
+                tr("A programação foi alterada depois da simulação. Execute o ensaio novamente para gerar um CSV compatível com os valores atuais."),
             )
             return
-        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("Arquivo CSV", "*.csv")])
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[(tr("Arquivo CSV"), "*.csv")])
         if not path:
             return
         write_results_csv(path, self.samples, self._result_program)
-        self.status_var.set(f"Resultado exportado: {Path(path).name}")
+        self.status_var.set(tr("Resultado exportado: {name}").format(name=Path(path).name))
 
 
 class StepDialog(tk.Toplevel):
     def __init__(self, parent: tk.Misc, step: TestStep) -> None:
         super().__init__(parent)
-        self.title("Configurar etapa")
+        self.title(tr("Configurar etapa"))
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
         self.result: TestStep | None = None
-        self.action_var = tk.StringVar(value=ACTION_LABELS[step.action])
+        self._label_actions = {
+            tr(label): action for action, label in ACTION_LABELS.items()
+        }
+        self.action_var = tk.StringVar(value=tr(ACTION_LABELS[step.action]))
         self.target_var = tk.StringVar(value=f"{step.target_position_mm:g}")
         self.speed_var = tk.StringVar(value=f"{step.speed_mm_min:g}")
         self.duration_var = tk.StringVar(value=f"{step.duration_s:g}")
@@ -3753,23 +3908,23 @@ class StepDialog(tk.Toplevel):
 
         frame = ttk.Frame(self, padding=14)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="Ação").grid(row=0, column=0, sticky="w")
-        action_box = ttk.Combobox(frame, textvariable=self.action_var, values=list(LABEL_ACTIONS), state="readonly", width=26)
+        ttk.Label(frame, text=tr("Ação")).grid(row=0, column=0, sticky="w")
+        action_box = ttk.Combobox(frame, textvariable=self.action_var, values=list(self._label_actions), state="readonly", width=26)
         action_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         action_box.bind("<<ComboboxSelected>>", lambda _event: self._update_fields())
-        self.target_label = ttk.Label(frame, text="Posição-alvo (mm)")
+        self.target_label = ttk.Label(frame, text=tr("Posição-alvo (mm)"))
         self.target_label.grid(row=2, column=0, sticky="w")
         self.target_entry = ttk.Entry(frame, textvariable=self.target_var)
         self.target_entry.grid(row=3, column=0, sticky="ew", padx=(0, 8), pady=(0, 8))
-        ttk.Label(frame, text="Velocidade (mm/min)").grid(row=2, column=1, sticky="w")
+        ttk.Label(frame, text=tr("Velocidade (mm/min)")).grid(row=2, column=1, sticky="w")
         self.speed_entry = ttk.Entry(frame, textvariable=self.speed_var)
         self.speed_entry.grid(row=3, column=1, sticky="ew", pady=(0, 8))
-        self.return_note = ttk.Label(frame, text="No retorno, posição inicial e velocidade da compressão são automáticas.", foreground="#555")
+        self.return_note = ttk.Label(frame, text=tr("No retorno, posição inicial e velocidade da compressão são automáticas."), foreground="#555")
         self.return_note.grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        ttk.Label(frame, text="Tempo de manutenção (s)").grid(row=5, column=0, columnspan=2, sticky="w")
+        ttk.Label(frame, text=tr("Tempo de manutenção (s)")).grid(row=5, column=0, columnspan=2, sticky="w")
         self.duration_entry = ttk.Entry(frame, textvariable=self.duration_var)
         self.duration_entry.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 12))
-        ttk.Label(frame, text="Tempo de espera após a etapa (s)").grid(
+        ttk.Label(frame, text=tr("Tempo de espera após a etapa (s)")).grid(
             row=7, column=0, columnspan=2, sticky="w"
         )
         self.wait_after_entry = ttk.Entry(frame, textvariable=self.wait_after_var)
@@ -3778,8 +3933,8 @@ class StepDialog(tk.Toplevel):
         )
         buttons = ttk.Frame(frame)
         buttons.grid(row=9, column=0, columnspan=2, sticky="e")
-        ttk.Button(buttons, text="Cancelar", command=self.destroy).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Aplicar", command=self._accept).pack(side="left")
+        ttk.Button(buttons, text=tr("Cancelar"), command=self.destroy).pack(side="left", padx=4)
+        ttk.Button(buttons, text=tr("Aplicar"), command=self._accept).pack(side="left")
         self.bind("<Return>", lambda _event: self._accept())
         self.bind("<Escape>", lambda _event: self.destroy())
         self._update_fields()
@@ -3787,10 +3942,10 @@ class StepDialog(tk.Toplevel):
         self.focus_set()
 
     def _update_fields(self) -> None:
-        action = LABEL_ACTIONS[self.action_var.get()]
+        action = self._label_actions[self.action_var.get()]
         is_position_controlled = action == "compressao"
         self.target_label.configure(
-            text="Posição-alvo (mm)" if is_position_controlled else "Posição (calculada pela carga)"
+            text=tr("Posição-alvo (mm)") if is_position_controlled else tr("Posição (calculada pela carga)")
         )
         self.target_entry.configure(state="normal" if is_position_controlled else "disabled")
         self.speed_entry.configure(state="normal" if action in ("compressao", "tracao") else "disabled")
@@ -3801,7 +3956,7 @@ class StepDialog(tk.Toplevel):
 
     def _accept(self) -> None:
         try:
-            action = LABEL_ACTIONS[self.action_var.get()]
+            action = self._label_actions[self.action_var.get()]
             self.result = TestStep(
                 action=action,
                 target_position_mm=float(self.target_var.get().replace(",", ".")) if action == "compressao" else 0.0,
@@ -3816,6 +3971,6 @@ class StepDialog(tk.Toplevel):
             if self.result.wait_after_s < 0:
                 raise ValueError("O tempo de espera não pode ser negativo.")
         except (ValueError, KeyError) as error:
-            messagebox.showerror("Valor inválido", str(error), parent=self)
+            messagebox.showerror(tr("Valor inválido"), str(error), parent=self)
             return
         self.destroy()
