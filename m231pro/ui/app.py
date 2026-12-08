@@ -34,7 +34,11 @@ from m231pro.core.reporting import (
 from m231pro.core.process_control import terminate_other_m231pro_processes
 from m231pro.core.storage import ResultsRepository
 from m231pro.hardware.backend import LocalMachineBackend, MachineController, MachineState
-from m231pro.hardware.ftdi import FtdiProbeResult, probe_project_ftdi
+from m231pro.hardware.ftdi import (
+    FtdiProbeResult,
+    probe_project_ftdi,
+    select_m231_device,
+)
 from m231pro.hardware.m231 import NativeM231Backend
 from m231pro.i18n import available_languages, get_language, language_name, set_language, tr
 from remote_control.identity import machine_credential, station_id
@@ -63,6 +67,8 @@ from m231pro.core.simulation import (
     force_from_kn,
     force_to_kn,
     motion_target_position,
+    displacement_for_display,
+    position_for_display,
     oriented_displacement,
 )
 
@@ -409,7 +415,21 @@ def write_results_csv(
         previous: Sample | None = None
         for sample in samples_to_export:
             delta_time = sample.time_s - previous.time_s if previous else 0.0
-            delta_position = sample.position_mm - previous.position_mm if previous else 0.0
+            shown_position = position_for_display(
+                program.initial_position_mm,
+                sample.position_mm,
+                program.specimen_type,
+            )
+            previous_position = (
+                position_for_display(
+                    program.initial_position_mm,
+                    previous.position_mm,
+                    program.specimen_type,
+                )
+                if previous
+                else shown_position
+            )
+            delta_position = shown_position - previous_position if previous else 0.0
             calculated_speed = (
                 abs(delta_position) / delta_time * 60.0
                 if delta_time > 1e-12
@@ -419,8 +439,15 @@ def write_results_csv(
                     format_csv_number(sample.time_s),
                     format_csv_number(delta_time),
                     format_csv_number(force_from_kn(sample.force_kn, force_unit)),
-                    format_csv_number(sample.position_mm),
-                    format_csv_number(sample.displacement_mm),
+                    format_csv_number(shown_position),
+                    format_csv_number(
+                        displacement_for_display(
+                            program.initial_position_mm,
+                            sample.position_mm,
+                            sample.action,
+                            program.specimen_type,
+                        )
+                    ),
                     format_csv_number(delta_position),
                     format_csv_number(calculated_speed),
                     sample.cycle,
@@ -611,9 +638,8 @@ class TestProLabApp(tk.Tk):
         self._draw_chart()
         self._refresh_run_list()
         if was_running:
-            self.pause_button.configure(
-                text=tr("Continuar" if was_paused else "Pausar")
-            )
+            self._paused = was_paused
+            self._update_execution_controls()
         self.status_var.set(tr("Idioma alterado."))
 
     def _build_ui(self) -> None:
@@ -827,10 +853,21 @@ class TestProLabApp(tk.Tk):
         controls.pack(fill="x")
         run_controls = ttk.Frame(controls)
         run_controls.pack(fill="x")
-        ttk.Button(run_controls, text=tr("▶ Executar ensaio"), command=self._start).pack(side="left")
+        self.run_button = ttk.Button(
+            run_controls,
+            text=tr("▶ Executar ensaio"),
+            command=self._start,
+        )
+        self.run_button.pack(side="left")
         self.pause_button = ttk.Button(run_controls, text=tr("Pausar"), command=self._toggle_pause)
         self.pause_button.pack(side="left", padx=5)
-        ttk.Button(run_controls, text=tr("■ Parar"), style="Danger.TButton", command=self._stop).pack(side="left")
+        self.stop_button = ttk.Button(
+            run_controls,
+            text=tr("■ Parar"),
+            style="Danger.TButton",
+            command=self._stop,
+        )
+        self.stop_button.pack(side="left")
         self.machine_state_var = tk.StringVar(value=tr("Pronta em modo local"))
         ttk.Label(run_controls, textvariable=self.machine_state_var).pack(side="right")
 
@@ -840,12 +877,17 @@ class TestProLabApp(tk.Tk):
         speed_controls = ttk.Frame(manual)
         speed_controls.pack(anchor="center")
         ttk.Label(speed_controls, text=tr("Velocidade")).pack(side="left")
-        ttk.Entry(
+        self.manual_speed_selector = ttk.Spinbox(
             speed_controls,
             textvariable=self.manual_speed_var,
             width=8,
             justify="center",
-        ).pack(side="left", padx=(6, 3))
+            from_=1,
+            to=1000,
+            increment=10,
+            format="%.0f",
+        )
+        self.manual_speed_selector.pack(side="left", padx=(6, 3))
         ttk.Label(speed_controls, text=tr("mm/min")).pack(side="left")
 
         movement_buttons = ttk.Frame(manual, padding=(0, 7, 0, 5))
@@ -893,7 +935,12 @@ class TestProLabApp(tk.Tk):
             command=self._zero_force,
         ).pack(side="left", padx=3)
 
-        metrics = ttk.Frame(right, padding=(0, 12))
+        interface_background = ttk.Style(self).lookup("TFrame", "background")
+        if not interface_background:
+            interface_background = self.cget("background")
+        display_box = ttk.LabelFrame(right, text=tr("Display"), padding=8)
+        display_box.pack(fill="x", pady=(12, 0))
+        metrics = tk.Frame(display_box, background=interface_background)
         metrics.pack(fill="x")
         self.force_var = tk.StringVar(value="0,00 kN")
         self.position_var = tk.StringVar(value="0,00 mm")
@@ -906,10 +953,63 @@ class TestProLabApp(tk.Tk):
             (tr("Deslocamento"), self.displacement_var),
             (tr("Tempo"), self.time_var),
         )
+        for column in range(len(metric_fields)):
+            metrics.grid_columnconfigure(column, weight=1, uniform="metric_display")
+        display_accents = ("#e0a23b", "#4c9bd6", "#9b7bd8", "#57b88a")
         for column, (label, variable) in enumerate(metric_fields):
-            ttk.Label(metrics, text=label, foreground="#555").grid(row=0, column=column, sticky="w", padx=(0 if column == 0 else 22, 0))
-            ttk.Label(metrics, textvariable=variable, style="Status.TLabel").grid(row=1, column=column, sticky="w", padx=(0 if column == 0 else 22, 0))
-        ttk.Label(metrics, textvariable=self.stage_var).grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
+            card = tk.Frame(
+                metrics,
+                background="#17212b",
+                highlightbackground="#526675",
+                highlightcolor="#7890a0",
+                highlightthickness=1,
+                borderwidth=0,
+                height=82,
+            )
+            card.grid(
+                row=0,
+                column=column,
+                sticky="nsew",
+                padx=(0 if column == 0 else 4, 0 if column == len(metric_fields) - 1 else 4),
+            )
+            card.grid_propagate(False)
+            tk.Frame(card, background=display_accents[column], height=3).pack(fill="x")
+            tk.Label(
+                card,
+                text=label.upper(),
+                background="#17212b",
+                foreground="#aebdc8",
+                font=("Segoe UI", 8, "bold"),
+                anchor="w",
+            ).pack(fill="x", padx=9, pady=(7, 0))
+            tk.Label(
+                card,
+                textvariable=variable,
+                background="#17212b",
+                foreground="#f5f7fa",
+                font=("Consolas", 16, "bold"),
+                anchor="center",
+            ).pack(fill="both", expand=True, padx=5, pady=(0, 5))
+        status_box = ttk.LabelFrame(right, text=tr("Estado"), padding=6)
+        status_box.pack(fill="x", pady=(7, 0))
+        status_strip = tk.Frame(
+            status_box,
+            background=interface_background,
+            highlightbackground="#d4dce2",
+            highlightthickness=1,
+            borderwidth=0,
+        )
+        status_strip.pack(fill="x")
+        tk.Label(
+            status_strip,
+            textvariable=self.stage_var,
+            background=interface_background,
+            foreground="#465764",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+            padx=9,
+            pady=4,
+        ).pack(fill="x")
 
         runs_box = ttk.LabelFrame(right, text=tr("Ensaios desta sessão"), padding=6)
         runs_box.pack(fill="both", expand=True, pady=(0, 4))
@@ -986,6 +1086,34 @@ class TestProLabApp(tk.Tk):
             value=tr("Sistema pronto em modo local. A maquina pode permanecer offline.")
         )
         ttk.Label(self, textvariable=self.status_var, relief="sunken", anchor="w", padding=5).pack(fill="x", side="bottom")
+        self._update_execution_controls()
+
+    def _update_execution_controls(self) -> None:
+        """Mantém os botões de execução coerentes com o estado real do ensaio."""
+        running = bool(getattr(self, "_running", False))
+        paused = bool(getattr(self, "_paused", False))
+
+        run_button = self.__dict__.get("run_button")
+        if run_button is not None:
+            run_button.configure(state="disabled" if running else "normal")
+
+        pause_button = self.__dict__.get("pause_button")
+        if pause_button is not None:
+            pause_button.configure(
+                state="normal" if running else "disabled",
+                text=tr("Continuar" if paused else "Pausar"),
+            )
+
+        stop_button = self.__dict__.get("stop_button")
+        if stop_button is not None:
+            stop_button.configure(state="normal" if running else "disabled")
+
+        # Movimento manual e ensaio programado não podem disputar o mesmo
+        # atuador. O botão manual de parada continua disponível fora do ensaio.
+        for name in ("up_button", "down_button"):
+            button = self.__dict__.get(name)
+            if button is not None:
+                button.configure(state="disabled" if running else "normal")
 
     @staticmethod
     def _number(value: str) -> float:
@@ -1259,7 +1387,11 @@ class TestProLabApp(tk.Tk):
                 steps.append(
                     {
                         "action": "move",
-                        "target_position_mm": item.target_position_mm,
+                        "target_position_mm": motion_target_position(
+                            program.initial_position_mm,
+                            item.action,
+                            item.target_position_mm,
+                        ),
                         "speed_mm_min": item.speed_mm_min,
                         "wait_after_s": item.wait_after_s,
                     }
@@ -2194,7 +2326,7 @@ class TestProLabApp(tk.Tk):
         self._running = True
         self._paused = False
         self._schedule_chart_refresh()
-        self.pause_button.configure(text=tr("Pausar"))
+        self._update_execution_controls()
         self._save_checkpoint()
         self._update_current_run_row()
         if getattr(self.machine.backend, "is_physical", False):
@@ -2305,6 +2437,7 @@ class TestProLabApp(tk.Tk):
                 candidate = next(self._sample_iter)
             except StopIteration:
                 self._running = False
+                self._update_execution_controls()
                 self.repository.clear_checkpoint()
                 self.status_var.set(tr("Ensaio recuperado já estava concluído."))
                 return
@@ -2318,7 +2451,7 @@ class TestProLabApp(tk.Tk):
         self._pause_started_monotonic = None
         self._running = True
         self._paused = False
-        self.pause_button.configure(text=tr("Pausar"))
+        self._update_execution_controls()
         self._update_current_run_row()
         self.status_var.set(
             tr("Ensaio recuperado. Tempo acumulado: {elapsed:.1f} s; continuando aquisição.").format(
@@ -2334,9 +2467,14 @@ class TestProLabApp(tk.Tk):
         self._last_force_kn = sample.force_kn
         force_unit = self._selected_force_unit()
         self.force_var.set(format_force(sample.force_kn, force_unit, 2))
-        self.position_var.set(f"{sample.position_mm:.2f} mm".replace(".", ","))
+        shown_position = position_for_display(
+            self.program.initial_position_mm,
+            sample.position_mm,
+            self.program.specimen_type,
+        )
+        self.position_var.set(f"{shown_position:.2f} mm".replace(".", ","))
         self.displacement_var.set(
-            f"{sample.displacement_mm:.2f} mm".replace(".", ",")
+            f"{displacement_for_display(self.program.initial_position_mm, sample.position_mm, sample.action, self.program.specimen_type):.2f} mm".replace(".", ",")
         )
         self.time_var.set(format_elapsed_display(sample.time_s))
         self.stage_var.set(
@@ -2361,11 +2499,13 @@ class TestProLabApp(tk.Tk):
             if step is None:
                 speed = None
             elif sample.action == "descompressao":
-                compression = next(
-                    (item for item in self.program.steps if item.action == "compressao"),
-                    None,
+                return_speed = next(
+                    (item.speed_mm_min for item in self.program.steps if item.action == "compressao"),
+                    step.speed_mm_min,
                 )
-                speed = -(compression.speed_mm_min if compression else step.speed_mm_min)
+                speed = abs(return_speed) * (
+                    1 if self.program.initial_position_mm > sample.position_mm else -1
+                )
             else:
                 target = motion_target_position(
                     self.program.initial_position_mm,
@@ -2381,6 +2521,7 @@ class TestProLabApp(tk.Tk):
             self._started_monotonic = time.monotonic() - sample.time_s
         self._paused = False
         self._running = True
+        self._update_execution_controls()
         return True
 
     def _load_latest_saved_run(self) -> None:
@@ -2395,6 +2536,7 @@ class TestProLabApp(tk.Tk):
         self._current_run_finished_at = getattr(latest_run, "ended_at", "")
         self._running = False
         self._paused = False
+        self._update_execution_controls()
         self._load_program_to_ui()
         self._draw_chart()
         self.status_var.set(
@@ -2424,12 +2566,21 @@ class TestProLabApp(tk.Tk):
     @staticmethod
     def _attempt_hardware_connection() -> HardwareConnectionAttempt:
         result = probe_project_ftdi(DRIVER_ROOT)
-        if not result.devices or result.dll_path is None:
+        selected_device = select_m231_device(result.devices)
+        if selected_device is None or result.dll_path is None:
             return HardwareConnectionAttempt(result)
         backend = NativeM231Backend(
             result.dll_path,
-            device_index=result.devices[0].index,
+            device_index=selected_device.index,
+            device_serial_number=selected_device.serial_number or None,
         )
+        calibration = getattr(backend, "calibration", None)
+        if calibration is not None:
+            backend.calibration = replace(
+                calibration,
+                auto_zero_on_connect=False,
+                legacy_panel_enabled=True,
+            )
         try:
             backend.connect()
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
@@ -2691,6 +2842,7 @@ class TestProLabApp(tk.Tk):
                 self._pause_started_monotonic = (
                     time.monotonic() if was_running else None
                 )
+                self._update_execution_controls()
                 if was_running:
                     self._recovered_sample = self.samples[-1] if self.samples else None
                     self._recovered_physical_state = None
@@ -2744,7 +2896,7 @@ class TestProLabApp(tk.Tk):
             self._paused = True
             self._pause_started_monotonic = time.monotonic()
             self.machine.pause()
-            self.pause_button.configure(text=tr("Continuar"))
+            self._update_execution_controls()
             self.stage_var.set(tr("PAUSADO — POSSÍVEL RUPTURA DO PINO"))
             self.status_var.set(
                 tr("Queda brusca de carga detectada; ensaio pausado. Reposicione a máquina e pressione Continuar para testar os pinos restantes.")
@@ -2753,10 +2905,31 @@ class TestProLabApp(tk.Tk):
             self.after(100, self._poll_machine)
             return
         force_unit = self._selected_force_unit()
+        program = self.__dict__.get("program")
+        initial_position = float(getattr(program, "initial_position_mm", 0.0))
+        specimen_type = str(getattr(program, "specimen_type", "compressao"))
+        shown_position = position_for_display(
+            initial_position,
+            telemetry.position_mm,
+            specimen_type,
+        )
+        samples = self.__dict__.get("samples", [])
+        latest_sample = samples[-1] if samples else None
+        current_action = (
+            self.__dict__.get("_pending_sample").action
+            if self.__dict__.get("_pending_sample") is not None
+            else latest_sample.action if latest_sample is not None else (
+                "compressao" if specimen_type == "compressao" else "tracao"
+            )
+        )
+        if telemetry.state == MachineState.JOG_DOWN:
+            current_action = "compressao" if specimen_type == "compressao" else "descompressao"
+        elif telemetry.state == MachineState.JOG_UP:
+            current_action = "descompressao" if specimen_type == "compressao" else "tracao"
         self.force_var.set(format_force(telemetry.force_kn, force_unit, 2))
-        self.position_var.set(f"{telemetry.position_mm:.2f} mm".replace(".", ","))
+        self.position_var.set(f"{shown_position:.2f} mm".replace(".", ","))
         self.displacement_var.set(
-            f"{telemetry.displacement_mm:.2f} mm".replace(".", ",")
+            f"{displacement_for_display(initial_position, telemetry.position_mm, current_action, specimen_type):.2f} mm".replace(".", ",")
         )
         state_labels = {
             MachineState.IDLE: tr("Pronta em modo local"),
@@ -2791,17 +2964,31 @@ class TestProLabApp(tk.Tk):
                 MachineState.OFFLINE: tr("Máquina offline."),
             }
             self.status_var.set(status_messages[telemetry.state])
-        if telemetry.state == MachineState.ALARM and getattr(self, "_running", False):
-            self._running = False
-            self._paused = False
-            self._sample_iter = None
-            self._pending_sample = None
-            self._mark_remote_run_finished("faulted")
-            self.stage_var.set(tr("PARADA DE SEGURANÇA"))
-            self.status_var.set(tr("Ensaio físico interrompido: {alarm}").format(alarm=telemetry.alarm))
-            if self.samples:
-                self._persist_result("alarme")
+        if telemetry.state in (MachineState.STOPPED, MachineState.ALARM):
+            self._stop_active_physical_run(telemetry)
         self.after(100, self._poll_machine)
+
+    def _stop_active_physical_run(self, telemetry: MachineTelemetry) -> None:
+        """Finaliza o agendamento quando a M231 confirma uma parada física."""
+        if not getattr(self, "_running", False):
+            return
+        self._running = False
+        self._paused = False
+        self._sample_iter = None
+        self._pending_sample = None
+        self._update_execution_controls()
+        self._mark_remote_run_finished("faulted")
+        self._set_manual_motion_indicator(MachineState.STOPPED)
+        if telemetry.state == MachineState.ALARM:
+            self.stage_var.set(tr("PARADA DE SEGURANÇA"))
+            result_status = "alarme"
+        else:
+            self.stage_var.set(tr("PARADA FÍSICA CONFIRMADA"))
+            result_status = "interrompido"
+        reason = telemetry.alarm or tr("A controladora confirmou a parada.")
+        self.status_var.set(tr("Ensaio físico interrompido: {alarm}").format(alarm=reason))
+        if self.samples:
+            self._persist_result(result_status)
 
     def _update_live_chart_sample(self, telemetry: object) -> None:
         """Mantém no gráfico a última telemetria sem persistir uma amostra extra."""
@@ -2908,6 +3095,7 @@ class TestProLabApp(tk.Tk):
             sample = self._pending_sample
         except StopIteration:
             self._running = False
+            self._update_execution_controls()
             self.machine.complete()
             self._mark_remote_run_finished("completed")
             self.stage_var.set(tr("Ensaio concluído"))
@@ -2936,14 +3124,8 @@ class TestProLabApp(tk.Tk):
             and self.program.auto_return_traction
             and sample.time_s >= self.program.duration_h * 3600.0 - 1e-9
         )
-        if traction_finished:
-            traction_step = next(
-                step for step in self.program.steps if step.action == "tracao"
-            )
-            self.machine.return_position(
-                self.program.initial_position_mm,
-                traction_step.speed_mm_min,
-            )
+        physical = None
+        physical_stop = False
         if getattr(self.machine.backend, "is_physical", False):
             physical = self.machine.telemetry()
             sample = replace(
@@ -2957,13 +3139,23 @@ class TestProLabApp(tk.Tk):
                     else sample.action
                 ),
             )
+            physical_stop = physical.state in (MachineState.STOPPED, MachineState.ALARM)
             sample = replace(
                 sample,
-                displacement_mm=oriented_displacement(
+                displacement_mm=displacement_for_display(
                     self.program.initial_position_mm,
                     sample.position_mm,
                     sample.action,
+                    self.program.specimen_type,
                 ),
+            )
+        if traction_finished and not physical_stop:
+            traction_step = next(
+                step for step in self.program.steps if step.action == "tracao"
+            )
+            self.machine.return_position(
+                self.program.initial_position_mm,
+                traction_step.speed_mm_min,
             )
         if sample.acquired:
             self.samples.append(sample)
@@ -2973,11 +3165,20 @@ class TestProLabApp(tk.Tk):
         self._last_force_kn = sample.force_kn
         force_unit = self._selected_force_unit()
         self.force_var.set(format_force(sample.force_kn, force_unit, 2))
-        self.position_var.set(f"{sample.position_mm:.2f} mm".replace(".", ","))
+        shown_position = position_for_display(
+            self.program.initial_position_mm,
+            sample.position_mm,
+            self.program.specimen_type,
+        )
+        self.position_var.set(f"{shown_position:.2f} mm".replace(".", ","))
         self.displacement_var.set(f"{sample.displacement_mm:.2f} mm".replace(".", ","))
         self.time_var.set(format_elapsed_display(sample.time_s))
+        if physical_stop and physical is not None:
+            self._stop_active_physical_run(physical)
+            return
         if sample.action == "limite_seguranca":
             self._running = False
+            self._update_execution_controls()
             self.machine.emergency_stop("Limite de carga excedido")
             self._mark_remote_run_finished("faulted")
             self.stage_var.set(tr("PARADA DE SEGURANÇA"))
@@ -3002,6 +3203,7 @@ class TestProLabApp(tk.Tk):
             # O ensaio termina no tempo configurado. O retorno é movimento
             # físico independente e não deve prolongar o relógio do ensaio.
             self._running = False
+            self._update_execution_controls()
             self._pending_sample = None
             self._mark_remote_run_finished("completed")
             self._draw_chart()
@@ -3054,7 +3256,7 @@ class TestProLabApp(tk.Tk):
             self._started_monotonic += now - self._pause_started_monotonic
             self._pause_started_monotonic = None
             self.machine.resume()
-        self.pause_button.configure(text=tr("Continuar" if self._paused else "Pausar"))
+        self._update_execution_controls()
         self._update_current_run_row()
         self.status_var.set(tr("Simulação pausada.") if self._paused else tr("Simulação retomada."))
 
@@ -3072,6 +3274,7 @@ class TestProLabApp(tk.Tk):
         self._pause_started_monotonic = None
         if hasattr(self, "machine"):
             self.machine.stop()
+        self._update_execution_controls()
         if hasattr(self, "stage_var"):
             self.stage_var.set(tr("Parado"))
             self.status_var.set(tr("Execução parada pela operação."))
@@ -3296,6 +3499,7 @@ class TestProLabApp(tk.Tk):
                 return False
             self._running = False
             self._paused = False
+            self._update_execution_controls()
             self._sample_iter = None
             self._pending_sample = None
             self._pause_started_monotonic = None
@@ -3678,9 +3882,19 @@ class TestProLabApp(tk.Tk):
         measured_max_time = max(sample.time_s for sample in chart_samples)
         max_time = measured_max_time or 1.0
         force_unit = result_program.force_unit
-        metric_values = [
-            force_from_kn(sample.force_kn, force_unit) if is_traction else sample.position_mm
+        shown_positions = [
+            position_for_display(
+                result_program.initial_position_mm,
+                sample.position_mm,
+                result_program.specimen_type,
+            )
             for sample in chart_samples
+        ]
+        metric_values = [
+            force_from_kn(sample.force_kn, force_unit)
+            if is_traction
+            else shown_position
+            for sample, shown_position in zip(chart_samples, shown_positions)
         ]
         metric_min = min(metric_values)
         metric_max = max(metric_values)
@@ -3701,12 +3915,22 @@ class TestProLabApp(tk.Tk):
         compression_positions = (
             [force_from_kn(sample.force_kn, force_unit) for sample in chart_samples
              if sample.action in primary_actions]
-            if is_traction else chart_position_marks(chart_samples, primary_actions)
+            if is_traction
+            else [
+                shown_position
+                for sample, shown_position in zip(chart_samples, shown_positions)
+                if sample.action in primary_actions
+            ]
         )
         return_positions = (
             [force_from_kn(sample.force_kn, force_unit) for sample in chart_samples
              if sample.action in return_actions]
-            if is_traction else chart_position_marks(chart_samples, return_actions)
+            if is_traction
+            else [
+                shown_position
+                for sample, shown_position in zip(chart_samples, shown_positions)
+                if sample.action in return_actions
+            ]
         )
         grid_positions = spaced_chart_marks(
             metric_values,
@@ -3790,11 +4014,12 @@ class TestProLabApp(tk.Tk):
 
         marker_points: list[tuple[float, float, str, Sample]] = []
         previous_point: tuple[float, float] | None = None
-        for sample in chart_samples:
+        for sample, shown_position in zip(chart_samples, shown_positions):
             x = plot_left + sample.time_s / max_time * plot_width
             metric_value = (
                 force_from_kn(sample.force_kn, force_unit)
-                if is_traction else sample.position_mm
+                if is_traction
+                else shown_position
             )
             y = metric_y(metric_value)
             color = "#d76500" if sample.action in {

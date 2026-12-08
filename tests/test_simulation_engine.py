@@ -11,9 +11,11 @@ from m231pro.core.simulation import (
     TestProgram,
     TestStep,
     compression_return_template,
+    displacement_for_display,
     force_from_kn,
     force_to_kn,
     oriented_displacement,
+    position_for_display,
     traction_pin_template,
     TractionEngine,
 )
@@ -47,14 +49,30 @@ class TestSimulationEngine(unittest.TestCase):
         program = compression_return_template()
         samples = list(SimulationEngine(program, sample_period_s=0.1).samples())
 
-        self.assertEqual(50.0, max(sample.position_mm for sample in samples))
+        self.assertEqual(-50.0, min(sample.position_mm for sample in samples))
         self.assertEqual(program.initial_position_mm, samples[-1].position_mm)
         compression_time = next(
-            sample.time_s for sample in samples if sample.position_mm == 50.0
+            sample.time_s for sample in samples if sample.position_mm == -50.0
         )
         final_time = samples[-1].time_s
         self.assertAlmostEqual(30.0, compression_time, places=6)
         self.assertAlmostEqual(62.0, final_time, places=6)
+
+    def test_display_sign_follows_test_mode_not_encoder_direction(self):
+        self.assertEqual(50.0, position_for_display(0.0, -50.0, "compressao"))
+        self.assertEqual(50.0, position_for_display(0.0, 50.0, "tracao_pino"))
+        self.assertEqual(
+            50.0,
+            displacement_for_display(0.0, -50.0, "compressao", "compressao"),
+        )
+        self.assertEqual(
+            -40.0,
+            displacement_for_display(0.0, -40.0, "descompressao", "compressao"),
+        )
+        self.assertEqual(
+            -40.0,
+            displacement_for_display(0.0, 40.0, "descompressao", "tracao_pino"),
+        )
 
     def test_force_is_only_a_safety_limit_and_stops_motion(self):
         program = compression_return_template()
@@ -68,7 +86,7 @@ class TestSimulationEngine(unittest.TestCase):
         self.assertTrue(engine.stopped_by_safety)
         self.assertEqual("limite_seguranca", samples[-1].action)
         self.assertGreater(abs(samples[-1].force_kn), 61.0)
-        self.assertLess(samples[-1].position_mm, 50.0)
+        self.assertGreater(samples[-1].position_mm, -50.0)
 
     def test_default_simulation_does_not_invent_sensor_load(self):
         samples = list(SimulationEngine(compression_return_template()).samples())
@@ -86,7 +104,7 @@ class TestSimulationEngine(unittest.TestCase):
         self.assertEqual(1.0, samples[-1].position_mm)
         self.assertEqual(1.0, samples[-1].displacement_mm)
         self.assertEqual(1.0, oriented_displacement(0.0, 1.0, "tracao"))
-        self.assertEqual(1.0, oriented_displacement(0.0, 1.0, "compressao"))
+        self.assertEqual(1.0, oriented_displacement(0.0, -1.0, "compressao"))
 
     def test_traction_returns_to_initial_position_at_test_speed(self):
         program = traction_pin_template()
@@ -215,7 +233,7 @@ class TestSimulationEngine(unittest.TestCase):
         compression_end = next(
             sample.time_s
             for sample in samples
-            if sample.action == "compressao" and sample.position_mm == 50.0
+            if sample.action == "compressao" and sample.position_mm == -50.0
         )
         wait_end = max(
             sample.time_s
@@ -245,7 +263,7 @@ class TestSimulationEngine(unittest.TestCase):
         compression_end = next(
             sample.time_s
             for sample in samples
-            if sample.action == "compressao" and sample.position_mm == 50.0
+            if sample.action == "compressao" and sample.position_mm == -50.0
         )
         wait_events = [
             sample for sample in samples if sample.action == "aguardar_etapa"
@@ -269,7 +287,7 @@ class TestSimulationEngine(unittest.TestCase):
         program = TestProgram(
             name="Cenario 500 mm",
             force_limit_kn=61,
-            position_min_mm=0,
+            position_min_mm=-500,
             position_max_mm=500,
             initial_position_mm=0,
             wait_before_decompression_s=20,
@@ -287,7 +305,7 @@ class TestSimulationEngine(unittest.TestCase):
             [round(sample.time_s) for sample in samples],
         )
         self.assertEqual("aguardar_descompressao", samples[6].action)
-        self.assertEqual(500, samples[6].position_mm)
+        self.assertEqual(-500, samples[6].position_mm)
 
     def test_acquisition_points_follow_configured_distance(self):
         program = compression_return_template()
@@ -300,7 +318,7 @@ class TestSimulationEngine(unittest.TestCase):
         ]
 
         self.assertEqual(
-            [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 40.0, 30.0, 20.0, 10.0, 0.0],
+            [0.0, -10.0, -20.0, -30.0, -40.0, -50.0, -40.0, -30.0, -20.0, -10.0, 0.0],
             acquired_positions,
         )
 
@@ -315,7 +333,7 @@ class TestSimulationEngine(unittest.TestCase):
             round(sample.position_mm, 6) for sample in samples if sample.acquired
         ]
 
-        self.assertEqual([0.0, 10.0, 20.0, 25, 15.0, 5.0, 0.0], acquired_positions)
+        self.assertEqual([0.0, -10.0, -20.0, -25.0, -15.0, -5.0, 0.0], acquired_positions)
 
     def test_cycles_repeat_and_return_to_initial_position(self):
         program = TestProgram(
@@ -333,7 +351,7 @@ class TestSimulationEngine(unittest.TestCase):
         samples = list(SimulationEngine(program, 0.5).samples())
 
         self.assertEqual({1, 2, 3}, {sample.cycle for sample in samples})
-        peaks = [sample for sample in samples if sample.position_mm == 20]
+        peaks = [sample for sample in samples if sample.position_mm == -10]
         self.assertEqual(3, len(peaks))
         self.assertEqual(5, samples[-1].position_mm)
 

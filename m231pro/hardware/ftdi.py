@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 import struct
 import sys
+import time
 from ctypes import wintypes
 from typing import Protocol
 
 
 FT_OK = 0
+FT_DEVICE_NOT_FOUND = 3
 FT_PURGE_RX = 1
 FT_PURGE_TX = 2
 VIRTUAL_SESSION_RESET_FRAME = b"R\x80\x80\x80\x80\x80\r"
@@ -19,6 +21,7 @@ PE64_MACHINES = {0x8664, 0xAA64}
 VIRTUAL_MAPPING_NAME = "Local\\M231VirtualD2xx"
 VIRTUAL_MAGIC = 0x3233314D
 VIRTUAL_MODE_ENV = "M231PRO_HARDWARE_MODE"
+FT_OPEN_BY_SERIAL_NUMBER = 1
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,8 @@ class D2xxConnectionSettings:
     usb_transfer_size: int = 65536
     usb_out_transfer_size: int = 512
     deadman_timeout_ms: int = 500
+    # O TESTPro legado aguardava 1 s depois de cada etapa de ativacao.
+    initialization_delay_s: float = 1.0
 
 
 class D2xxLibrary(Protocol):
@@ -238,6 +243,28 @@ def enumerate_d2xx_devices(library: D2xxLibrary) -> tuple[FtdiDevice, ...]:
     return tuple(devices)
 
 
+def select_m231_device(devices: tuple[FtdiDevice, ...]) -> FtdiDevice | None:
+    """Escolhe a controladora com a mesma identidade usada pelo legado.
+
+    A ordem da lista D2XX nao identifica a M231 quando ha mais de um FTDI
+    conectado. Primeiro usamos uma identidade textual explicita; se houver
+    apenas um dispositivo com numero de serie, ele e o alvo deterministico.
+    """
+    if not devices:
+        return None
+    named = tuple(
+        device
+        for device in devices
+        if "m231" in f"{device.serial_number} {device.description}".lower()
+    )
+    if len(named) == 1:
+        return named[0]
+    serial_devices = tuple(device for device in devices if device.serial_number)
+    if len(serial_devices) == 1:
+        return serial_devices[0]
+    return devices[0]
+
+
 def probe_ftdi(dll_path: str | Path) -> FtdiProbeResult:
     """Verifica DLL e enumera FTDI; deliberadamente nao chama FT_Open/FT_Write."""
     path = Path(dll_path).resolve()
@@ -366,9 +393,11 @@ class D2xxTransport:
         self,
         dll_path: str | Path,
         settings: D2xxConnectionSettings | None = None,
+        serial_number: str | None = None,
     ):
         self.dll_path = Path(dll_path).resolve()
         self.settings = settings or D2xxConnectionSettings()
+        self.serial_number = serial_number or ""
         self._library = None
         self._handle = ctypes.c_void_p()
 
@@ -392,6 +421,13 @@ class D2xxTransport:
             raise RuntimeError(f"Nao foi possivel carregar a D2XX: {error}") from error
         library.FT_Open.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
         library.FT_Open.restype = ctypes.c_uint32
+        if hasattr(library, "FT_OpenEx"):
+            library.FT_OpenEx.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            library.FT_OpenEx.restype = ctypes.c_uint32
         library.FT_Close.argtypes = [ctypes.c_void_p]
         library.FT_Close.restype = ctypes.c_uint32
         library.FT_ResetDevice.argtypes = [ctypes.c_void_p]
@@ -449,21 +485,55 @@ class D2xxTransport:
         if self.is_open:
             return
         self._library = self._load()
-        self._check(self._library.FT_Open(index, ctypes.byref(self._handle)), "FT_Open")
+        serial_buffer = None
+        if self.serial_number and hasattr(self._library, "FT_OpenEx"):
+            serial_buffer = ctypes.create_string_buffer(
+                self.serial_number.encode("ascii", errors="replace") + b"\0"
+            )
+            serial_status = int(
+                self._library.FT_OpenEx(
+                    ctypes.cast(serial_buffer, ctypes.c_void_p),
+                    FT_OPEN_BY_SERIAL_NUMBER,
+                    ctypes.byref(self._handle),
+                )
+            )
+            if serial_status != FT_OK:
+                # A list obtained by FT_GetDeviceInfoDetail can become stale
+                # between enumeration and open (USB re-enumeration, driver
+                # reset, or a legacy controller changing its USB identity).
+                # Preserve the legacy serial-first path, but recover through
+                # the exact index selected from that same enumeration when
+                # D2XX reports only DEVICE_NOT_FOUND.
+                self._handle = ctypes.c_void_p()
+                if serial_status != FT_DEVICE_NOT_FOUND:
+                    self._check(serial_status, "FT_OpenEx(serial)")
+                self._check(
+                    self._library.FT_Open(index, ctypes.byref(self._handle)),
+                    "FT_Open(index fallback)",
+                )
+        else:
+            self._check(
+                self._library.FT_Open(index, ctypes.byref(self._handle)),
+                "FT_Open",
+            )
         try:
             # Preserve a mesma ordem de inicializacao de bo+a::v no legado.
             self._check(self._library.FT_ResetDevice(self._handle), "FT_ResetDevice")
+            self._wait_after_initialization_step()
             self.purge()
+            self._wait_after_initialization_step()
             self._check(
                 self._library.FT_SetLatencyTimer(
                     self._handle, self.settings.latency_timer_ms
                 ),
                 "FT_SetLatencyTimer",
             )
+            self._wait_after_initialization_step()
             self._check(
                 self._library.FT_SetBaudRate(self._handle, self.settings.baud_rate),
                 "FT_SetBaudRate",
             )
+            self._wait_after_initialization_step()
             self._check(
                 self._library.FT_SetDataCharacteristics(
                     self._handle,
@@ -473,6 +543,7 @@ class D2xxTransport:
                 ),
                 "FT_SetDataCharacteristics",
             )
+            self._wait_after_initialization_step()
             self._check(
                 self._library.FT_SetFlowControl(
                     self._handle,
@@ -482,6 +553,7 @@ class D2xxTransport:
                 ),
                 "FT_SetFlowControl",
             )
+            self._wait_after_initialization_step()
             self._check(
                 self._library.FT_SetTimeouts(
                     self._handle,
@@ -508,6 +580,13 @@ class D2xxTransport:
         except Exception:
             self.close()
             raise
+
+    def _wait_after_initialization_step(self) -> None:
+        delay = self.settings.initialization_delay_s
+        if delay < 0:
+            raise ValueError("O atraso de inicializacao FTDI nao pode ser negativo.")
+        if delay:
+            time.sleep(delay)
 
     def close(self) -> None:
         if self._library is not None and self.is_open:

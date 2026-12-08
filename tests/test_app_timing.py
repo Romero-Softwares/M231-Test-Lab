@@ -98,6 +98,12 @@ class TestAppTiming(unittest.TestCase):
         self.assertEqual("return", recipe["steps"][-1]["action"])
         self.assertEqual(100.0, recipe["steps"][-1]["speed_mm_min"])
 
+    def test_compression_is_serialized_as_downward_physical_position(self):
+        recipe = TestProLabApp._program_to_remote_recipe(compression_return_template())
+
+        self.assertIsNotNone(recipe)
+        self.assertEqual(-50.0, recipe["steps"][0]["target_position_mm"])
+
     def test_remote_recipe_preserves_configured_waits(self):
         program = compression_return_template()
         program.steps[0].wait_after_s = 7.0
@@ -542,9 +548,10 @@ class TestAppTiming(unittest.TestCase):
         class NativeBackend:
             is_physical = True
 
-            def __init__(self, dll_path, device_index=0):
+            def __init__(self, dll_path, device_index=0, device_serial_number=None):
                 self.dll_path = dll_path
                 self.device_index = device_index
+                self.device_serial_number = device_serial_number
                 self.connected = False
 
             def connect(self):
@@ -899,6 +906,71 @@ class TestAppTiming(unittest.TestCase):
         self.assertEqual("▼  DESCER", app.down_button.options["text"])
         self.assertEqual("■  PARAR", app.manual_stop_button.options["text"])
 
+    def test_execution_controls_follow_running_and_paused_state(self):
+        class Button:
+            def __init__(self):
+                self.options = {}
+
+            def configure(self, **kwargs):
+                self.options.update(kwargs)
+
+        app = TestProLabApp.__new__(TestProLabApp)
+        app.run_button = Button()
+        app.pause_button = Button()
+        app.stop_button = Button()
+        app.up_button = Button()
+        app.down_button = Button()
+        app._running = False
+        app._paused = False
+
+        app._update_execution_controls()
+
+        self.assertEqual("normal", app.run_button.options["state"])
+        self.assertEqual("disabled", app.pause_button.options["state"])
+        self.assertEqual("disabled", app.stop_button.options["state"])
+        self.assertEqual("normal", app.up_button.options["state"])
+
+        app._running = True
+        app._update_execution_controls()
+
+        self.assertEqual("disabled", app.run_button.options["state"])
+        self.assertEqual("normal", app.pause_button.options["state"])
+        self.assertEqual("normal", app.stop_button.options["state"])
+        self.assertEqual("disabled", app.up_button.options["state"])
+
+        app._paused = True
+        app._update_execution_controls()
+
+        self.assertEqual("Continuar", app.pause_button.options["text"])
+        self.assertEqual("normal", app.stop_button.options["state"])
+
+        app._running = False
+        app._paused = False
+        app._update_execution_controls()
+
+        self.assertEqual("Pausar", app.pause_button.options["text"])
+        self.assertEqual("disabled", app.pause_button.options["state"])
+        self.assertEqual("disabled", app.stop_button.options["state"])
+
+        app._running = True
+        app._paused = True
+        app._chart_job = None
+        app._sample_iter = iter(())
+        app._pending_sample = None
+        app._live_chart_sample = None
+        app._pause_started_monotonic = None
+        app.machine = type("Machine", (), {"stop": lambda self: None})()
+        app.samples = []
+        app.stage_var = type("Variable", (), {"set": lambda self, value: None})()
+        app.status_var = type("Variable", (), {"set": lambda self, value: None})()
+        app._update_current_run_row = lambda: None
+
+        app._stop()
+
+        self.assertEqual("Pausar", app.pause_button.options["text"])
+        self.assertEqual("disabled", app.pause_button.options["state"])
+        self.assertEqual("disabled", app.stop_button.options["state"])
+
     def test_poll_updates_status_when_course_limit_stops_machine(self):
         class Variable:
             def __init__(self):
@@ -944,6 +1016,62 @@ class TestAppTiming(unittest.TestCase):
         self.assertEqual("Parada", app.machine_state_var.value)
         self.assertIn("PARADA", app.status_var.value)
         self.assertIn("100 mm", app.status_var.value)
+
+    def test_poll_stopped_physical_run_does_not_continue_sending_samples(self):
+        class Variable:
+            def __init__(self):
+                self.value = ""
+
+            def set(self, value):
+                self.value = value
+
+        class Button:
+            def configure(self, **_kwargs):
+                pass
+
+        class Machine:
+            backend = type("PhysicalBackend", (), {"is_physical": True})()
+
+            def telemetry(self):
+                return MachineTelemetry(
+                    1.0,
+                    force_kn=2.0,
+                    position_mm=-3.0,
+                    displacement_mm=3.0,
+                    state=MachineState.STOPPED,
+                    hardware_connected=True,
+                    alarm="Parada pelo sensor de proximidade/limite da máquina",
+                )
+
+        app = TestProLabApp.__new__(TestProLabApp)
+        app.machine = Machine()
+        app._last_machine_position = -2.0
+        app._last_machine_state = MachineState.JOG_DOWN
+        app._return_direction = -1
+        app._running = True
+        app._paused = False
+        app._sample_iter = iter(())
+        app._pending_sample = None
+        app.samples = []
+        app._last_checkpoint_monotonic = float("inf")
+        app.up_button = Button()
+        app.manual_stop_button = Button()
+        app.down_button = Button()
+        app.force_var = Variable()
+        app.position_var = Variable()
+        app.displacement_var = Variable()
+        app.machine_state_var = Variable()
+        app.status_var = Variable()
+        app.stage_var = Variable()
+        app.after = lambda *_args: None
+        app._update_live_chart_sample = lambda _telemetry: None
+        app._mark_remote_run_finished = lambda _status: None
+        app._persist_result = lambda _status: 1
+
+        app._poll_machine()
+
+        self.assertFalse(app._running)
+        self.assertIn("sensor", app.status_var.value.lower())
 
     def test_chart_draws_one_load_label_beside_each_real_acquisition(self):
         class RecordingCanvas:
@@ -1065,7 +1193,7 @@ class TestAppTiming(unittest.TestCase):
         self.assertEqual(1, remaining_delay_ms(0.05, 100.0, 100.0499))
 
     def test_csv_identifies_that_load_does_not_come_from_a_sensor(self):
-        sample = Sample(60.0, 0.0, 100.0, 100.0, 1, 1, "compressao", True)
+        sample = Sample(60.0, 0.0, -100.0, 100.0, 1, 1, "compressao", True)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "resultado.csv"
             write_results_csv(path, [sample], compression_return_template())
@@ -1098,9 +1226,9 @@ class TestAppTiming(unittest.TestCase):
         program = compression_return_template()
         samples = [
             Sample(0.0, 0.0, 0.0, 0.0, 1, 0, "inicio", True),
-            Sample(1.0, 0.0, 1.0, 1.0, 1, 1, "compressao", False),
-            Sample(6.0, 0.0, 10.0, 10.0, 1, 1, "compressao", True),
-            Sample(8.0, 0.0, 10.0, 10.0, 1, 2, "aguardar_descompressao", True),
+            Sample(1.0, 0.0, -1.0, 1.0, 1, 1, "compressao", False),
+            Sample(6.0, 0.0, -10.0, 10.0, 1, 1, "compressao", True),
+            Sample(8.0, 0.0, -10.0, 10.0, 1, 2, "aguardar_descompressao", True),
             Sample(14.0, 0.0, 0.0, 0.0, 1, 2, "descompressao", True),
         ]
         with tempfile.TemporaryDirectory() as directory:
@@ -1110,7 +1238,7 @@ class TestAppTiming(unittest.TestCase):
 
         self.assertEqual(5, len(rows))
         self.assertIn("6;6;0;10;10;10;100", rows[2])
-        self.assertIn("8;2;0;10;10;0;0", rows[3])
+        self.assertIn("8;2;0;10;-10;0;0", rows[3])
         self.assertIn("14;6;0;0;0;-10;100", rows[4])
 
 

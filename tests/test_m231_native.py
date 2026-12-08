@@ -9,7 +9,10 @@ from m231pro.hardware.m231 import (
     NativeM231Backend,
     decode_7bit_block,
     encode_command,
+    legacy_panel_data_frames,
+    legacy_panel_init_frame,
     motion_frames,
+    render_legacy_panel_bitmap,
 )
 from usb_machine_emulator.protocol import VIRTUAL_POSITION_ZERO_STATUS
 
@@ -31,6 +34,26 @@ def telemetry_frame(
         encoder,
         *status,
         0,
+    )
+    return encode_command(0x7F, raw)
+
+
+def compact_telemetry_frame(
+    load=1000,
+    position_analog=2000,
+    extensometer=3000,
+    auxiliary=4000,
+    encoder=5000,
+    status=(1, 2, 3, 4),
+):
+    raw = struct.pack(
+        "<iiiiiBBBB",
+        load,
+        position_analog,
+        extensometer,
+        auxiliary,
+        encoder,
+        *status,
     )
     return encode_command(0x7F, raw)
 
@@ -96,6 +119,62 @@ class TestM231Protocol(unittest.TestCase):
         decoded = decode_7bit_block(up[1:6])
         self.assertAlmostEqual(-75.5, struct.unpack("<f", decoded)[0])
 
+    def test_legacy_panel_uses_h_initialization_and_i_j_bitmap_blocks(self):
+        init = legacy_panel_init_frame(3)
+        self.assertEqual(ord("H"), init[0])
+        init_payload = b"".join(
+            decode_7bit_block(init[1 + offset : 1 + offset + 5])
+            for offset in range(0, 40, 5)
+        )
+        self.assertEqual(3, init_payload[7])
+
+        bitmap = render_legacy_panel_bitmap(12.34, -5.6, 7.8)
+        self.assertEqual(1024, len(bitmap))
+        frames = legacy_panel_data_frames(bitmap)
+        self.assertEqual(32, len(frames))
+        self.assertEqual((ord("I"), ord("J")), tuple(frame[0] for frame in frames[:2]))
+        self.assertEqual(42, len(frames[0]))
+        self.assertTrue(any(bitmap))
+
+    def test_legacy_panel_does_not_burst_frames_and_uses_legacy_order(self):
+        transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
+        backend = NativeM231Backend(
+            "unused.dll",
+            calibration=M231Calibration(
+                legacy_panel_enabled=True,
+                legacy_panel_meter_id=0,
+            ),
+            transport_factory=lambda _path, _settings: transport,
+            connect_timeout_s=0.1,
+        )
+
+        backend.connect()
+
+        panel_writes = [
+            payload
+            for payload in transport.writes
+            if payload[0] in (ord("H"), ord("I"), ord("J"))
+        ]
+        self.assertEqual(ord("H"), panel_writes[0][0])
+        self.assertLessEqual(len(backend._panel_tx_queue), 32)
+
+        now = 1_000_000_000.0
+        for _ in range(40):
+            backend._flush_legacy_panel(now)
+            now += 1.0
+
+        panel_writes = [
+            payload
+            for payload in transport.writes
+            if payload[0] in (ord("H"), ord("I"), ord("J"))
+        ]
+        self.assertEqual(33, len(panel_writes))
+        self.assertEqual(ord("H"), panel_writes[0][0])
+        self.assertEqual(
+            [ord("I"), *([ord("J")] * 31)],
+            [payload[0] for payload in panel_writes[1:]],
+        )
+
     def test_virtual_backend_zero_commands_are_sent_only_to_virtual_dll(self):
         transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
         backend = NativeM231Backend(
@@ -131,6 +210,13 @@ class TestM231Protocol(unittest.TestCase):
 
         self.assertEqual(10, decoded[0].load_counts)
         self.assertEqual(50, decoded[0].encoder_counts)
+        self.assertEqual(4, decoded[0].limit_state)
+
+    def test_decodes_compact_physical_telemetry_without_reserved_word(self):
+        decoded = M231FrameDecoder().feed(compact_telemetry_frame(encoder=-321))
+
+        self.assertEqual(1, len(decoded))
+        self.assertEqual(-321, decoded[0].encoder_counts)
         self.assertEqual(4, decoded[0].limit_state)
 
     def test_connection_timeout_reports_when_controller_sends_no_bytes(self):
@@ -187,6 +273,24 @@ class TestM231Protocol(unittest.TestCase):
 
         self.assertAlmostEqual(0.0, telemetry.force_kn, places=3)
         self.assertAlmostEqual(0.0, telemetry.position_mm, places=5)
+
+    def test_physical_calibration_can_keep_load_present_at_connection(self):
+        transport = FakeTransport(telemetry_frame(load=100_000, encoder=0))
+        backend = NativeM231Backend(
+            "unused.dll",
+            calibration=M231Calibration(
+                auto_zero_on_connect=False,
+                load_capacity_kn=100.0,
+                load_adjustment_positive=1.0,
+                load_adjustment_negative=1.0,
+            ),
+            transport_factory=lambda _path, _settings: transport,
+            connect_timeout_s=0.1,
+        )
+
+        backend.connect()
+
+        self.assertAlmostEqual(1.252, backend.telemetry().force_kn, places=3)
 
     def test_checkpoint_blocks_resume_when_real_load_or_position_changed(self):
         transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
@@ -291,6 +395,21 @@ class TestM231Protocol(unittest.TestCase):
         self.assertEqual(2, len(transport.writes))
         payload = decode_7bit_block(transport.writes[-2][1:6])
         self.assertAlmostEqual(30.0, struct.unpack("<f", payload)[0])
+
+    def test_compression_sample_commands_downward_speed(self):
+        transport = FakeTransport(telemetry_frame(load=0, encoder=0))
+        backend = NativeM231Backend(
+            "unused.dll",
+            transport_factory=lambda _path, _settings: transport,
+            connect_timeout_s=0.1,
+        )
+
+        backend.connect()
+        backend.apply_sample(Sample(0.0, 0.0, 0.0, 0.0, 1, 0, "inicio", True))
+        backend.apply_sample(Sample(1.0, 0.0, -1.0, 1.0, 1, 1, "compressao", True))
+
+        payload = decode_7bit_block(transport.writes[-2][1:6])
+        self.assertAlmostEqual(-60.0, struct.unpack("<f", payload)[0])
 
     def test_traction_keeps_program_speed_between_sparse_samples(self):
         transport = FakeTransport(telemetry_frame(load=0, encoder=0))
@@ -444,6 +563,86 @@ class TestM231Protocol(unittest.TestCase):
         self.assertEqual(0.0, struct.unpack("<f", stop_payload)[0])
         with self.assertRaises(ValueError):
             backend.jog(1, 60.0)
+
+    def test_limit_feedback_stops_motion_and_updates_telemetry_state(self):
+        transport = FakeTransport(telemetry_frame(encoder=0, status=(0, 0, 0, 0)))
+        backend = NativeM231Backend(
+            "unused.dll",
+            calibration=M231Calibration(encoder_mm_per_count=0.01),
+            transport_factory=lambda _path, _settings: transport,
+            connect_timeout_s=0.1,
+        )
+        backend.connect()
+        backend.jog(1, 60.0)
+        transport.received.extend(
+            telemetry_frame(encoder=0, status=(0, 0, 0, 1))
+        )
+
+        telemetry = backend.telemetry()
+
+        self.assertEqual(MachineState.STOPPED, telemetry.state)
+        self.assertIn("sensor", telemetry.alarm.lower())
+        stop_payload = decode_7bit_block(transport.writes[-2][1:6])
+        self.assertEqual(0.0, struct.unpack("<f", stop_payload)[0])
+
+    def test_stalled_encoder_stops_commanded_motion(self):
+        transport = FakeTransport(telemetry_frame(encoder=0, status=(0, 0, 0, 0)))
+        backend = NativeM231Backend(
+            "unused.dll",
+            calibration=M231Calibration(
+                encoder_mm_per_count=0.01,
+                motion_feedback_timeout_s=1.5,
+            ),
+            transport_factory=lambda _path, _settings: transport,
+            connect_timeout_s=0.1,
+        )
+        backend.connect()
+        backend.jog(1, 60.0)
+        backend._last_motion_progress_monotonic -= 2.0
+        transport.received.extend(
+            telemetry_frame(encoder=0, status=(0, 0, 0, 0))
+        )
+
+        telemetry = backend.telemetry()
+
+        self.assertEqual(MachineState.STOPPED, telemetry.state)
+        self.assertIn("movimento", telemetry.alarm.lower())
+
+    def test_stalled_encoder_does_not_rearm_stop_by_default(self):
+        transport = FakeTransport(telemetry_frame(encoder=0, status=(0, 0, 0, 0)))
+        backend = NativeM231Backend(
+            "unused.dll",
+            calibration=M231Calibration(encoder_mm_per_count=0.01),
+            transport_factory=lambda _path, _settings: transport,
+            connect_timeout_s=0.1,
+        )
+        backend.connect()
+        backend.jog(1, 60.0)
+        backend._last_motion_progress_monotonic -= 2.0
+        transport.received.extend(telemetry_frame(encoder=0, status=(0, 0, 0, 0)))
+
+        telemetry = backend.telemetry()
+
+        self.assertEqual(MachineState.JOG_UP, telemetry.state)
+        self.assertEqual(60.0, backend._commanded_speed)
+
+    def test_stopped_feedback_cannot_be_rearmed_by_a_later_sample(self):
+        transport = FakeTransport(telemetry_frame(encoder=0, status=(0, 0, 0, 0)))
+        backend = NativeM231Backend(
+            "unused.dll",
+            transport_factory=lambda _path, _settings: transport,
+            connect_timeout_s=0.1,
+        )
+        backend.connect()
+        backend.jog(1, 60.0)
+        transport.received.extend(telemetry_frame(encoder=0, status=(0, 0, 0, 1)))
+        backend.telemetry()
+        writes_after_stop = len(transport.writes)
+
+        backend.apply_sample(Sample(1.0, 0.0, 1.0, 1.0, 1, 1, "compressao", True))
+
+        self.assertEqual(writes_after_stop, len(transport.writes))
+        self.assertEqual(MachineState.STOPPED, backend.telemetry().state)
 
 
 if __name__ == "__main__":

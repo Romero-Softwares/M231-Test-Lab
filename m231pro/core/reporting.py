@@ -8,7 +8,12 @@ import re
 import textwrap
 import unicodedata
 
-from m231pro.core.simulation import Sample, force_from_kn
+from m231pro.core.simulation import (
+    Sample,
+    displacement_for_display,
+    force_from_kn,
+    position_for_display,
+)
 from m231pro.core.storage import StoredRun
 from m231pro.i18n import tr
 
@@ -387,6 +392,8 @@ def _summary_canvas(run: StoredRun, samples: list[Sample]) -> "_PdfCanvas":
         320,
         use_time_axis=profile.use_time_axis,
         x_label=tr(profile.x_label),
+        specimen_type=program.specimen_type,
+        initial_position_mm=program.initial_position_mm,
     )
     _footer(canvas, 1, 1 + max(1, math.ceil(len(samples) / ROWS_PER_PAGE)))
     return canvas
@@ -494,8 +501,21 @@ def _data_canvas(
             str(offset + row_index + 1),
             _number(sample.time_s),
             _number(force_from_kn(sample.force_kn, unit)),
-            _number(sample.position_mm),
-            _number(sample.displacement_mm),
+            _number(
+                position_for_display(
+                    run.program.initial_position_mm,
+                    sample.position_mm,
+                    run.program.specimen_type,
+                )
+            ),
+            _number(
+                displacement_for_display(
+                    run.program.initial_position_mm,
+                    sample.position_mm,
+                    sample.action,
+                    run.program.specimen_type,
+                )
+            ),
             str(sample.cycle),
             str(sample.step),
             tr(ACTION_LABELS.get(sample.action, _clean_text(sample.action))),
@@ -554,12 +574,26 @@ def _draw_graph(
     *,
     use_time_axis: bool = False,
     x_label: str | None = None,
+    specimen_type: str = "compressao",
+    initial_position_mm: float = 0.0,
 ) -> None:
     canvas.stroke_rect(x, y, width, height, color=(0.55, 0.58, 0.60), width=0.7)
     if not samples:
         canvas.text(x + width / 2, y + height / 2, tr("Sem aquisições"), 9, align="center", color=(0.45, 0.47, 0.49))
         return
-    values_x = [sample.time_s for sample in samples] if use_time_axis else [sample.displacement_mm for sample in samples]
+    values_x = (
+        [sample.time_s for sample in samples]
+        if use_time_axis
+        else [
+            displacement_for_display(
+                initial_position_mm,
+                sample.position_mm,
+                sample.action,
+                specimen_type,
+            )
+            for sample in samples
+        ]
+    )
     values_y = [force_from_kn(sample.force_kn, unit) for sample in samples]
     min_x, max_x = min(values_x), max(values_x)
     min_y, max_y = min(values_y), max(values_y)

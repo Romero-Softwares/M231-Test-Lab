@@ -27,17 +27,61 @@ def motion_target_position(initial_position_mm: float, action: str, target_posit
 
     A convenção do ensaio é: compressão desce e tração sobe. Como o encoder
     considera subida positiva, a compressão fica no lado negativo e a tração
-    no lado positivo, independentemente do sinal digitado no modelo.
+    no lado positivo, independentemente do sinal digitado no modelo. O campo
+    de alvo representa a posição/magnitude do ensaio; o sentido é definido
+    pela ação, não pelo sinal digitado.
     """
+    distance = abs(float(target_position_mm) - float(initial_position_mm))
     if action == "tracao":
-        return float(initial_position_mm) + abs(
-            float(target_position_mm) - float(initial_position_mm)
-        )
+        return float(initial_position_mm) + distance
+    if action == "compressao":
+        return float(initial_position_mm) - distance
     return float(target_position_mm)
+
+
+def position_for_display(
+    initial_position_mm: float,
+    position_mm: float,
+    specimen_type: str,
+) -> float:
+    """Converte a coordenada do encoder para a convenção do ensaio.
+
+    A coordenada física continua sendo usada para os limites e comandos da
+    máquina. Na apresentação, porém, a direção principal do ensaio é sempre
+    positiva: compressão desce e tração sobe.
+    """
+    initial = float(initial_position_mm)
+    position = float(position_mm)
+    if specimen_type == "compressao":
+        return initial - (position - initial)
+    return position
+
+
+def displacement_for_display(
+    initial_position_mm: float,
+    position_mm: float,
+    action: str,
+    specimen_type: str,
+) -> float:
+    """Retorna o deslocamento com o sinal do movimento do ensaio.
+
+    A etapa principal é positiva e a etapa de retorno é negativa, tanto na
+    compressão (desce/sobe) quanto na tração (sobe/desce).
+    """
+    displacement = position_for_display(
+        initial_position_mm,
+        position_mm,
+        specimen_type,
+    ) - float(initial_position_mm)
+    if action in ("descompressao", "aguardar_descompressao"):
+        return -abs(displacement)
+    return displacement
 
 
 def oriented_displacement(initial_position_mm: float, position_mm: float, action: str) -> float:
     """Retorna deslocamento positivo na direção principal do ensaio."""
+    if action == "compressao":
+        return float(initial_position_mm) - float(position_mm)
     return float(position_mm) - float(initial_position_mm)
 
 
@@ -156,6 +200,16 @@ class TestProgram:
             if step.action == "compressao":
                 if step.target_position_mm == self.initial_position_mm:
                     raise ValueError("A posição de compressão deve diferir da posição inicial.")
+                physical_target = motion_target_position(
+                    self.initial_position_mm,
+                    step.action,
+                    step.target_position_mm,
+                )
+                if not self.position_min_mm <= physical_target <= self.position_max_mm:
+                    raise ValueError(
+                        "A posição-alvo física deve ficar entre "
+                        f"{self.position_min_mm:g} e {self.position_max_mm:g} mm."
+                    )
                 has_compression = True
             elif step.action == "tracao":
                 has_traction = True
@@ -252,8 +306,11 @@ class SimulationEngine:
         action: str,
         acquired: bool = False,
     ) -> Sample:
-        displacement = oriented_displacement(
-            self.program.initial_position_mm, position, action
+        displacement = displacement_for_display(
+            self.program.initial_position_mm,
+            position,
+            action,
+            self.program.specimen_type,
         )
         force = float(self.force_provider(position, displacement, elapsed))
         return Sample(elapsed, force, position, displacement, cycle, step, action, acquired)
@@ -530,7 +587,12 @@ class TractionEngine:
         displacement = force / self.program.traction_stiffness_kn_mm
         if resumed_return and self.start_position_mm is not None:
             position = self.start_position_mm
-            displacement = position - self.program.initial_position_mm
+            displacement = displacement_for_display(
+                self.program.initial_position_mm,
+                position,
+                "descompressao",
+                self.program.specimen_type,
+            )
         while not resumed_return and elapsed <= duration_s + 1e-9:
             force = (
                 float(self.force_provider(0.0, 0.0, elapsed))

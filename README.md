@@ -22,7 +22,9 @@ No modelo padrão de compressão e retorno:
 
 - velocidade de compressão: 100 mm/min;
 - limite de carga de segurança: 61 kN;
-- compressão até a posição configurada;
+- compressão até a posição configurada; o alvo é interpretado no sentido da
+  compressão, portanto o comando físico desce (encoder negativo), enquanto a
+  tração sobe (encoder positivo), independentemente do sinal digitado;
 - espera configurável antes de iniciar a descompressão;
 - descompressão automática até a posição inicial, na mesma velocidade usada na
   compressão;
@@ -88,6 +90,10 @@ FTDI diretamente no processo Python, configura os parâmetros da M231 e exige um
 telemetria válida antes de habilitar o controle. Movimento, parada, zeragem,
 retorno, aquisição e intertravamentos usam o protocolo binário nativo da
 controladora.
+
+Na máquina física, a carga não é zerada automaticamente ao conectar: isso
+preserva uma pré-carga já aplicada na célula. Use **Zerar carga** somente com a
+célula na condição de tara desejada.
 
 O codec do protocolo, os quadros de movimento, a telemetria fragmentada, a parada
 no alvo, o limite de carga e os fluxos offline são testáveis sem a máquina. A

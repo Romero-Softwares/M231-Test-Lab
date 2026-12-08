@@ -44,8 +44,8 @@ class RecordingD2xxLibrary:
     def __init__(self):
         self.calls = []
 
-        def open_handle(_index, handle_pointer):
-            handle_pointer._obj.value = 1
+        def open_handle(*args):
+            args[-1]._obj.value = 1
 
         names = (
             "FT_Close",
@@ -63,6 +63,7 @@ class RecordingD2xxLibrary:
             "FT_Write",
         )
         self.FT_Open = RecordingFunction("FT_Open", self.calls, open_handle)
+        self.FT_OpenEx = RecordingFunction("FT_OpenEx", self.calls, open_handle)
         for name in names:
             setattr(self, name, RecordingFunction(name, self.calls))
 
@@ -107,6 +108,55 @@ class TestFtdiProbe(unittest.TestCase):
             ],
             [name for name, _args in library.calls],
         )
+
+    def test_transport_can_open_the_selected_controller_by_serial(self):
+        library = RecordingD2xxLibrary()
+        transport = D2xxTransport(
+            "unused.dll",
+            settings=D2xxConnectionSettings(initialization_delay_s=0),
+            serial_number="M231-001",
+        )
+        transport._load = lambda: library
+
+        transport.open(index=7)
+
+        self.assertEqual("FT_OpenEx", library.calls[0][0])
+        self.assertEqual(1, library.calls[0][1][1])
+
+    def test_transport_falls_back_to_selected_index_when_serial_is_stale(self):
+        library = RecordingD2xxLibrary()
+
+        def serial_not_found(*args):
+            library.calls.append(("FT_OpenEx", args))
+            return 3
+
+        library.FT_OpenEx = serial_not_found
+        transport = D2xxTransport(
+            "unused.dll",
+            settings=D2xxConnectionSettings(initialization_delay_s=0),
+            serial_number="stale-serial",
+        )
+        transport._load = lambda: library
+
+        transport.open(index=4)
+
+        self.assertEqual(
+            ["FT_OpenEx", "FT_Open", "FT_ResetDevice"],
+            [name for name, _args in library.calls[:3]],
+        )
+
+    def test_transport_reproduces_legacy_activation_delays(self):
+        library = RecordingD2xxLibrary()
+        transport = D2xxTransport(
+            "unused.dll",
+            settings=D2xxConnectionSettings(initialization_delay_s=1),
+        )
+        transport._load = lambda: library
+
+        with patch("m231pro.hardware.ftdi.time.sleep") as sleep:
+            transport.open()
+
+        self.assertEqual([1] * 6, [call.args[0] for call in sleep.call_args_list])
 
     def test_reads_32_bit_pe_architecture(self):
         with tempfile.TemporaryDirectory() as directory:
