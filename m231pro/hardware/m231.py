@@ -58,9 +58,9 @@ class M231Calibration:
     # Ele só deve ser ativado pela UI quando a conexão for física; o emulador
     # virtual não implementa esse periférico.
     legacy_panel_enabled: bool = False
-    # Compatibilidade com configuracoes antigas; o valor nao e transmitido no
-    # quadro H, conforme a captura do TESTPro legado.
-    legacy_panel_meter_id: int = 0
+    # O painel da controladora instalada e o medidor digital 3; esse byte e
+    # transmitido no quadro H para selecionar o display correto.
+    legacy_panel_meter_id: int = 3
     legacy_panel_update_interval_s: float = 0.15
     # O TESTPro antigo aguardava 50 ms antes do primeiro bloco I, 200 ms
     # entre I e J e 100 ms entre pares. A controladora nao aceita a rajada
@@ -193,6 +193,7 @@ _PANEL_FONT = {
     "S": (0b0111111, 0b1100000, 0b1100000, 0b0111110, 0b0000011, 0b0000011, 0b1111110),
     "T": (0b1111111, 0b0001000, 0b0001000, 0b0001000, 0b0001000, 0b0001000, 0b0001000),
     "U": (0b1000001, 0b1000001, 0b1000001, 0b1000001, 0b1000001, 0b1000001, 0b0111110),
+    "X": (0b1000001, 0b0100010, 0b0010100, 0b0001000, 0b0010100, 0b0100010, 0b1000001),
 }
 
 
@@ -201,18 +202,19 @@ def legacy_session_reset_frame() -> bytes:
     return encode_command(LEGACY_SESSION_RESET_COMMAND, b"\x00\x00\x00\x00")
 
 
-def legacy_panel_init_frame(meter_id: int = 0) -> bytes:
+def legacy_panel_init_frame(meter_id: int = 3) -> bytes:
     """Quadro H usado pelo painel legado para selecionar o medidor físico."""
     if not 0 <= meter_id <= 0xFF:
         raise ValueError("O identificador do painel deve caber em um byte.")
     payload = bytearray(b" " * 32)
+    payload[7] = meter_id
     return encode_command(LEGACY_PANEL_INIT_COMMAND, bytes(payload))
 
 
 def render_legacy_panel_bitmap(
     force_kn: float,
-    position_mm: float,
-    displacement_mm: float,
+    extension_mm: float,
+    speed_mm_min: float,
     unit: str = "kN",
 ) -> bytes:
     """Renderiza os três valores em 128x64, formato de páginas do painel."""
@@ -228,8 +230,8 @@ def render_legacy_panel_bitmap(
         shown_force, force_suffix = force_kn, "KN"
     rows = (
         f"FORCE {shown_force:8.2f} {force_suffix}",
-        f"POS   {position_mm:8.2f} MM",
-        f"DISP  {displacement_mm:8.2f} MM",
+        f"EXTEN {extension_mm:8.2f} MM",
+        f"SPEED {abs(speed_mm_min):8.2f} MM",
     )
     bitmap = bytearray(LEGACY_PANEL_BYTES)
 
@@ -530,8 +532,13 @@ class NativeM231Backend:
             if self.transport.is_open:
                 self.transport.write(display_unit_frame(unit))
                 if self._raw is not None and self.calibration.legacy_panel_enabled:
-                    force, position, displacement = self._engineering_values(self._raw)
-                    self._send_legacy_panel(force, position, displacement, force_update=True)
+                    force, position, _displacement = self._engineering_values(self._raw)
+                    self._send_legacy_panel(
+                        force,
+                        position,
+                        self._commanded_speed,
+                        force_update=True,
+                    )
 
     def _write_speed(self, speed_mm_min: float) -> None:
         if not self.transport.is_open:
@@ -625,7 +632,7 @@ class NativeM231Backend:
                     hardware_connected=True,
                 )
                 if self.calibration.legacy_panel_enabled:
-                    self._send_legacy_panel(force, position, displacement)
+                    self._send_legacy_panel(force, position, self._commanded_speed)
             if self.calibration.legacy_panel_enabled:
                 self._flush_legacy_panel(time.monotonic())
             return bool(frames)

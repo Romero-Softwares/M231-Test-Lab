@@ -33,7 +33,12 @@ from m231pro.core.reporting import (
 )
 from m231pro.core.process_control import terminate_other_m231pro_processes
 from m231pro.core.storage import ResultsRepository
-from m231pro.hardware.backend import LocalMachineBackend, MachineController, MachineState
+from m231pro.hardware.backend import (
+    LocalMachineBackend,
+    MachineController,
+    MachineState,
+    MachineTelemetry,
+)
 from m231pro.hardware.ftdi import (
     FT_FLAGS_OPENED,
     FtdiProbeResult,
@@ -497,6 +502,7 @@ class TestProLabApp(tk.Tk):
         self._return_direction = 0
         self._last_machine_position: float | None = None
         self._last_force_kn = 0.0
+        self._last_machine_telemetry: MachineTelemetry | None = None
         self._live_chart_sample: Sample | None = None
         self._last_machine_state: MachineState | None = None
         self._steps_window: tk.Toplevel | None = None
@@ -2589,7 +2595,7 @@ class TestProLabApp(tk.Tk):
                 calibration,
                 auto_zero_on_connect=False,
                 legacy_panel_enabled=True,
-                legacy_panel_meter_id=0,
+                legacy_panel_meter_id=3,
             )
         try:
             backend.connect()
@@ -2669,6 +2675,7 @@ class TestProLabApp(tk.Tk):
             self.status_var.set(tr("Falha ao conectar: a tentativa não retornou um controlador."))
             return False
         self.machine.set_backend(attempt.backend)
+        self._last_machine_telemetry = None
         resume_ok = self._resume_physical_checkpoint(attempt.backend)
         self._start_physical_telemetry(attempt.backend)
         self._publish_force_unit(self._selected_force_unit())
@@ -2696,19 +2703,35 @@ class TestProLabApp(tk.Tk):
         # ainda estar saindo quando a reconexão começa; se ela publicar na
         # fila compartilhada, o erro antigo derruba a sessão recém-conectada
         # e deixa a máquina virtual bloqueada após a reconexão.
-        telemetry_results = queue.Queue()
+        # A tela precisa do estado mais recente, nao de um historico de
+        # leituras. Uma fila ilimitada pode nunca ficar vazia quando a placa
+        # publica no mesmo ritmo do callback do Tk, prendendo a interface no
+        # laço de drenagem e deixando os displays congelados.
+        telemetry_results = queue.Queue(maxsize=1)
         self._telemetry_results = telemetry_results
         self._telemetry_stop = threading.Event()
         stop = self._telemetry_stop
+
+        def publish(kind: str, value: object) -> None:
+            item = (kind, value)
+            while not stop.is_set():
+                try:
+                    telemetry_results.put_nowait(item)
+                    return
+                except queue.Full:
+                    try:
+                        telemetry_results.get_nowait()
+                    except queue.Empty:
+                        continue
 
         def worker() -> None:
             while not stop.is_set():
                 try:
                     value = telemetry()
                 except (OSError, RuntimeError, TimeoutError) as error:
-                    telemetry_results.put(("error", error))
+                    publish("error", error)
                     return
-                telemetry_results.put(("value", value))
+                publish("value", value)
                 if stop.wait(0.1):
                     return
 
@@ -2824,12 +2847,11 @@ class TestProLabApp(tk.Tk):
         try:
             if getattr(self.machine.backend, "is_physical", False):
                 if self.__dict__.get("_physical_telemetry_async", False):
-                    telemetry = None
-                    while True:
-                        try:
-                            result_kind, result_value = self._telemetry_results.get_nowait()
-                        except queue.Empty:
-                            break
+                    try:
+                        result_kind, result_value = self._telemetry_results.get_nowait()
+                    except queue.Empty:
+                        telemetry = None
+                    else:
                         if result_kind == "error":
                             raise result_value
                         telemetry = result_value
@@ -3137,7 +3159,9 @@ class TestProLabApp(tk.Tk):
         physical = None
         physical_stop = False
         if getattr(self.machine.backend, "is_physical", False):
-            physical = self.machine.telemetry()
+            physical = self.__dict__.get("_last_machine_telemetry")
+            if physical is None or not physical.hardware_connected:
+                physical = self.machine.telemetry()
             sample = replace(
                 sample,
                 force_kn=physical.force_kn,

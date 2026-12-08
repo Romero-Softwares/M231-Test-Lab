@@ -682,6 +682,35 @@ class TestAppTiming(unittest.TestCase):
         self.assertIsNot(old_queue, app._telemetry_results)
         self.assertTrue(app._physical_telemetry_async)
 
+    def test_physical_telemetry_queue_keeps_only_latest_value(self):
+        class Backend:
+            def __init__(self):
+                self.calls = 0
+
+            def telemetry(self):
+                self.calls += 1
+                return MachineTelemetry(
+                    timestamp=float(self.calls),
+                    force_kn=float(self.calls),
+                    hardware_connected=True,
+                )
+
+        app = TestProLabApp.__new__(TestProLabApp)
+        app._physical_telemetry_async = False
+        app._telemetry_results = __import__("queue").Queue()
+        app._telemetry_stop = __import__("threading").Event()
+        app._telemetry_thread = None
+
+        backend = Backend()
+        app._start_physical_telemetry(backend)
+        __import__("time").sleep(0.03)
+
+        self.assertEqual(1, app._telemetry_results.qsize())
+        kind, telemetry = app._telemetry_results.get_nowait()
+        self.assertEqual("value", kind)
+        self.assertGreaterEqual(telemetry.force_kn, 1.0)
+        app._stop_physical_telemetry()
+
     def test_failed_connection_does_not_leave_online_indicator(self):
         class Variable:
             def __init__(self):

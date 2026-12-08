@@ -1,5 +1,5 @@
 {
-  "name": "Compressão com retorno",
+  "name": "Shock Absorber test",
   "force_limit_kn": 61.0,
   "force_unit": "kN",
   "position_min_mm": -100.0,
@@ -29,11 +29,11 @@
       "wait_after_s": 7.0
     }
   ],
-  "wait_before_decompression_s": 0.0,
+  "wait_before_decompression_s": 5.0,
   "acquisition_interval_mm": 10.0,
   "specimen_type": "compressao",
-  "standard": "Procedimento interno",
-  "duration_h": 0.0,
+  "standard": "CMM-32-05-10",
+  "duration_h": 3600.0,
   "acquisition_interval_s": 60.0,
   "target_force_kn": 0.0,
   "traction_stiffness_kn_mm": 1.0,

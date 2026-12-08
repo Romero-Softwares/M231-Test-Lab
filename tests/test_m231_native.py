@@ -127,7 +127,9 @@ class TestM231Protocol(unittest.TestCase):
             decode_7bit_block(init[1 + offset : 1 + offset + 5])
             for offset in range(0, 40, 5)
         )
-        self.assertEqual(b" " * 32, init_payload)
+        expected = bytearray(b" " * 32)
+        expected[7] = 3
+        self.assertEqual(bytes(expected), init_payload)
 
         bitmap = render_legacy_panel_bitmap(12.34, -5.6, 7.8)
         self.assertEqual(1024, len(bitmap))
@@ -155,7 +157,9 @@ class TestM231Protocol(unittest.TestCase):
             payload for payload in transport.writes if payload[0] == ord("H")
         )
         raw = decode_7bit_block(init[1:6]) + decode_7bit_block(init[6:11])
-        self.assertEqual(b" " * 8, raw)
+        expected = bytearray(b" " * 8)
+        expected[7] = 3
+        self.assertEqual(bytes(expected), raw)
 
     def test_legacy_panel_does_not_burst_frames_and_uses_legacy_order(self):
         transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
@@ -163,7 +167,7 @@ class TestM231Protocol(unittest.TestCase):
             "unused.dll",
             calibration=M231Calibration(
                 legacy_panel_enabled=True,
-                legacy_panel_meter_id=0,
+                legacy_panel_meter_id=3,
             ),
             transport_factory=lambda _path, _settings: transport,
             connect_timeout_s=0.1,
