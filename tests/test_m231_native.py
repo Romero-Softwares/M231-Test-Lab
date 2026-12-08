@@ -11,6 +11,7 @@ from m231pro.hardware.m231 import (
     encode_command,
     legacy_panel_data_frames,
     legacy_panel_init_frame,
+    legacy_session_reset_frame,
     motion_frames,
     render_legacy_panel_bitmap,
 )
@@ -126,7 +127,7 @@ class TestM231Protocol(unittest.TestCase):
             decode_7bit_block(init[1 + offset : 1 + offset + 5])
             for offset in range(0, 40, 5)
         )
-        self.assertEqual(3, init_payload[7])
+        self.assertEqual(b" " * 32, init_payload)
 
         bitmap = render_legacy_panel_bitmap(12.34, -5.6, 7.8)
         self.assertEqual(1024, len(bitmap))
@@ -135,6 +136,26 @@ class TestM231Protocol(unittest.TestCase):
         self.assertEqual((ord("I"), ord("J")), tuple(frame[0] for frame in frames[:2]))
         self.assertEqual(42, len(frames[0]))
         self.assertTrue(any(bitmap))
+
+    def test_legacy_connection_starts_with_r_before_panel_activation(self):
+        self.assertEqual(b"R\x80\x80\x80\x80\x80\r", legacy_session_reset_frame())
+
+    def test_physical_panel_uses_the_legacy_h_payload(self):
+        transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
+        backend = NativeM231Backend(
+            "unused.dll",
+            calibration=M231Calibration(legacy_panel_enabled=True),
+            transport_factory=lambda _path, _settings: transport,
+            connect_timeout_s=0.1,
+        )
+
+        backend.connect()
+
+        init = next(
+            payload for payload in transport.writes if payload[0] == ord("H")
+        )
+        raw = decode_7bit_block(init[1:6]) + decode_7bit_block(init[6:11])
+        self.assertEqual(b" " * 8, raw)
 
     def test_legacy_panel_does_not_burst_frames_and_uses_legacy_order(self):
         transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
@@ -256,8 +277,11 @@ class TestM231Protocol(unittest.TestCase):
 
         self.assertEqual(2, transport.index)
         self.assertEqual(MachineState.JOG_UP, backend.telemetry().state)
-        self.assertEqual(2, len(transport.writes))
-        self.assertEqual((ord("0"), ord("X")), tuple(item[0] for item in transport.writes))
+        self.assertEqual(3, len(transport.writes))
+        self.assertEqual(
+            (ord("R"), ord("0"), ord("X")),
+            tuple(item[0] for item in transport.writes),
+        )
 
     def test_reopen_autozeroes_first_frame_without_reusing_manual_state(self):
         transport = FakeTransport(telemetry_frame(load=2114, encoder=3200))
@@ -392,7 +416,7 @@ class TestM231Protocol(unittest.TestCase):
         backend.begin_test(30.0)
         backend.apply_sample(Sample(0.0, 0.0, 0.0, 0.0, 1, 1, "tracao", True))
 
-        self.assertEqual(2, len(transport.writes))
+        self.assertEqual(3, len(transport.writes))
         payload = decode_7bit_block(transport.writes[-2][1:6])
         self.assertAlmostEqual(30.0, struct.unpack("<f", payload)[0])
 
@@ -426,7 +450,7 @@ class TestM231Protocol(unittest.TestCase):
 
         # O segundo ponto foi adquirido 60 s depois, mas isso nao pode
         # substituir a velocidade configurada no programa.
-        self.assertEqual(2, len(transport.writes))
+        self.assertEqual(3, len(transport.writes))
         payload = decode_7bit_block(transport.writes[-2][1:6])
         self.assertAlmostEqual(1.3, struct.unpack("<f", payload)[0], places=5)
 

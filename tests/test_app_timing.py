@@ -583,6 +583,33 @@ class TestAppTiming(unittest.TestCase):
         self.assertEqual(2, app.machine.backend.device_index)
         self.assertEqual("Conex\u00e3o OK", app.status_var.value)
 
+    def test_busy_ftdi_is_reported_without_opening_native_backend(self):
+        class Variable:
+            def __init__(self):
+                self.value = ""
+
+            def set(self, value):
+                self.value = value
+
+        device = FtdiDevice(0, "", "", 3, 0, 0, 1)
+        probe = FtdiProbeResult(
+            True,
+            (device,),
+            "FTDI detectada, mas a controladora ja esta aberta por outro processo.",
+            Path("ftd2xx64.dll"),
+        )
+        app = TestProLabApp.__new__(TestProLabApp)
+
+        with patch("m231pro.ui.app.probe_project_ftdi", return_value=probe), patch(
+            "m231pro.ui.app.NativeM231Backend",
+            side_effect=AssertionError("nao deve abrir FTDI ocupada"),
+        ):
+            attempt = app._attempt_hardware_connection()
+
+        self.assertIsNone(attempt.backend)
+        self.assertIsNotNone(attempt.error)
+        self.assertIn("ja esta aberta", str(attempt.error))
+
     def test_connection_loss_returns_to_local_mode_and_schedules_reconnection(self):
         class Variable:
             def __init__(self):

@@ -12,7 +12,12 @@ from typing import Protocol
 
 
 FT_OK = 0
-FT_DEVICE_NOT_FOUND = 3
+# Statuses defined by the FTDI D2XX API.  Keep these separate: status 2
+# means that the selected device is absent/stale, while status 3 means the
+# device could not be opened (for example because another interface owns it).
+FT_DEVICE_NOT_FOUND = 2
+FT_DEVICE_NOT_OPENED = 3
+FT_FLAGS_OPENED = 0x00000001
 FT_PURGE_RX = 1
 FT_PURGE_TX = 2
 VIRTUAL_SESSION_RESET_FRAME = b"R\x80\x80\x80\x80\x80\r"
@@ -297,6 +302,14 @@ def probe_ftdi(dll_path: str | Path) -> FtdiProbeResult:
 
     if not devices:
         return FtdiProbeResult(True, (), "Driver FTDI carregado; nenhum dispositivo conectado.", path)
+    if any(device.flags & FT_FLAGS_OPENED for device in devices):
+        return FtdiProbeResult(
+            True,
+            devices,
+            "FTDI detectada, mas a controladora ja esta aberta por outro processo; "
+            "feche TESTPro ou outro software que esteja usando a M231.",
+            path,
+        )
     if len(devices) == 1:
         device = devices[0]
         identity = device.description or "FTDI sem descricao"

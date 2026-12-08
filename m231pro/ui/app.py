@@ -35,6 +35,7 @@ from m231pro.core.process_control import terminate_other_m231pro_processes
 from m231pro.core.storage import ResultsRepository
 from m231pro.hardware.backend import LocalMachineBackend, MachineController, MachineState
 from m231pro.hardware.ftdi import (
+    FT_FLAGS_OPENED,
     FtdiProbeResult,
     probe_project_ftdi,
     select_m231_device,
@@ -2569,6 +2570,14 @@ class TestProLabApp(tk.Tk):
         selected_device = select_m231_device(result.devices)
         if selected_device is None or result.dll_path is None:
             return HardwareConnectionAttempt(result)
+        if selected_device.flags & FT_FLAGS_OPENED:
+            return HardwareConnectionAttempt(
+                result,
+                error=RuntimeError(
+                    "A controladora FTDI ja esta aberta por outro processo. "
+                    "Feche TESTPro ou outro software que esteja usando a M231."
+                ),
+            )
         backend = NativeM231Backend(
             result.dll_path,
             device_index=selected_device.index,
@@ -2580,6 +2589,7 @@ class TestProLabApp(tk.Tk):
                 calibration,
                 auto_zero_on_connect=False,
                 legacy_panel_enabled=True,
+                legacy_panel_meter_id=0,
             )
         try:
             backend.connect()

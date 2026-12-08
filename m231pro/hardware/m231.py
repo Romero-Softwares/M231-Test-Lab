@@ -19,6 +19,7 @@ from usb_machine_emulator.protocol import (
 
 FRAME_END = 0x0D
 TELEMETRY_COMMAND = 0x7F
+LEGACY_SESSION_RESET_COMMAND = ord("R")
 DISPLAY_UNIT_COMMAND = ord("U")
 DISPLAY_UNITS = ("N", "kN", "lbf", "kgf")
 LEGACY_PANEL_INIT_COMMAND = ord("H")
@@ -57,6 +58,8 @@ class M231Calibration:
     # Ele só deve ser ativado pela UI quando a conexão for física; o emulador
     # virtual não implementa esse periférico.
     legacy_panel_enabled: bool = False
+    # Compatibilidade com configuracoes antigas; o valor nao e transmitido no
+    # quadro H, conforme a captura do TESTPro legado.
     legacy_panel_meter_id: int = 0
     legacy_panel_update_interval_s: float = 0.15
     # O TESTPro antigo aguardava 50 ms antes do primeiro bloco I, 200 ms
@@ -193,12 +196,16 @@ _PANEL_FONT = {
 }
 
 
+def legacy_session_reset_frame() -> bytes:
+    """Quadro R enviado pelo TESTPro ao iniciar uma sessao da controladora."""
+    return encode_command(LEGACY_SESSION_RESET_COMMAND, b"\x00\x00\x00\x00")
+
+
 def legacy_panel_init_frame(meter_id: int = 0) -> bytes:
     """Quadro H usado pelo painel legado para selecionar o medidor físico."""
     if not 0 <= meter_id <= 0xFF:
         raise ValueError("O identificador do painel deve caber em um byte.")
     payload = bytearray(b" " * 32)
-    payload[7] = meter_id
     return encode_command(LEGACY_PANEL_INIT_COMMAND, bytes(payload))
 
 
@@ -434,6 +441,9 @@ class NativeM231Backend:
                 )
                 if reset_virtual_session is not None:
                     reset_virtual_session()
+            else:
+                # O TESTPro envia R pela mesma FTDI antes de ativar o painel.
+                self.transport.write(legacy_session_reset_frame())
             if self.calibration.legacy_panel_enabled:
                 self._activate_legacy_panel()
         deadline = time.monotonic() + self.connect_timeout_s

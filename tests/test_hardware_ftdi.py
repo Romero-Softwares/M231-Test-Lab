@@ -128,7 +128,7 @@ class TestFtdiProbe(unittest.TestCase):
 
         def serial_not_found(*args):
             library.calls.append(("FT_OpenEx", args))
-            return 3
+            return 2
 
         library.FT_OpenEx = serial_not_found
         transport = D2xxTransport(
