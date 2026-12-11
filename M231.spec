@@ -1,5 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
+
+
+release_name = os.environ.get("M231_RELEASE_NAME", "M231v7")
 
 a = Analysis(
     ['main.py'],
@@ -29,7 +33,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='M231Pro-Primeira-Versao',
+    name=release_name,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -49,5 +53,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='M231Pro-Primeira-Versao',
+    name=release_name,
 )

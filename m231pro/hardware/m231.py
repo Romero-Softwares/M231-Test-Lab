@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
+import os
 from pathlib import Path
 import struct
+import sys
 import threading
 import time
 from typing import Callable, Protocol
+import uuid
 
 from m231pro.core.simulation import Sample
 from m231pro.hardware.backend import MachineState, MachineTelemetry
@@ -28,6 +31,29 @@ LEGACY_PANEL_WIDTH = 128
 LEGACY_PANEL_HEIGHT = 64
 LEGACY_PANEL_BYTES = LEGACY_PANEL_WIDTH * LEGACY_PANEL_HEIGHT // 8
 ADC_FULL_SCALE = 8_388_592.0
+PROTOCOL_LOG_FILENAME = "m231-comunicacao.log"
+
+
+def application_directory() -> Path:
+    """Retorna a pasta do executavel, inclusive em um pacote PyInstaller."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def default_protocol_log_path() -> Path:
+    """Define o log padrao ao lado do executavel, com override por ambiente."""
+    configured = os.environ.get("M231_PROTOCOL_LOG", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return application_directory() / PROTOCOL_LOG_FILENAME
+
+
+def start_application_protocol_trace() -> "M231ProtocolTrace":
+    """Cria o arquivo de rastreio imediatamente ao iniciar o aplicativo."""
+    trace = M231ProtocolTrace()
+    trace.open()
+    return trace
 
 
 class ByteTransport(Protocol):
@@ -316,23 +342,83 @@ class M231FrameDecoder:
 
     def __init__(self) -> None:
         self._buffer = bytearray()
+        self.invalid_frames: list[tuple[str, bytes]] = []
 
     def feed(self, data: bytes) -> list[M231RawTelemetry]:
         self._buffer.extend(data)
         telemetry: list[M231RawTelemetry] = []
+        self.invalid_frames = []
         while FRAME_END in self._buffer:
             end = self._buffer.index(FRAME_END)
             frame = bytes(self._buffer[:end])
             del self._buffer[: end + 1]
-            if not frame or frame[0] != TELEMETRY_COMMAND:
+            if not frame:
+                self.invalid_frames.append(("empty", frame))
+                continue
+            if frame[0] != TELEMETRY_COMMAND:
+                self.invalid_frames.append(("unexpected_command", frame))
                 continue
             try:
                 telemetry.append(decode_telemetry_frame(frame))
             except ValueError:
+                self.invalid_frames.append(("invalid_telemetry", frame))
                 continue
         if len(self._buffer) > 4096:
+            self.invalid_frames.append(("buffer_overflow", bytes(self._buffer)))
             self._buffer.clear()
         return telemetry
+
+
+class M231ProtocolTrace:
+    """Registro opcional e legível da conversa bruta com a controladora."""
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        self.path = (
+            Path(path).expanduser()
+            if path is not None
+            else default_protocol_log_path()
+        )
+        self.session = uuid.uuid4().hex[:12]
+        self._handle = None
+
+    def open(self) -> None:
+        if self.path is None or self._handle is not None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._handle = self.path.open("a", encoding="utf-8")
+        except OSError:
+            self._handle = None
+
+    def write(self, event: str, **fields: object) -> None:
+        if self._handle is None:
+            return
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        millis = int(time.time() * 1000) % 1000
+        details = " ".join(f"{key}={value!s}" for key, value in fields.items())
+        line = f"{stamp}.{millis:03d} session={self.session} {event}"
+        if details:
+            line += " " + details
+        try:
+            self._handle.write(line + "\n")
+            self._handle.flush()
+        except OSError:
+            try:
+                self._handle.close()
+            except OSError:
+                pass
+            finally:
+                self._handle = None
+
+    def close(self) -> None:
+        if self._handle is None:
+            return
+        try:
+            self._handle.close()
+        except OSError:
+            pass
+        finally:
+            self._handle = None
 
 
 TransportFactory = Callable[[str | Path, D2xxConnectionSettings], ByteTransport]
@@ -351,6 +437,7 @@ class NativeM231Backend:
         calibration: M231Calibration | None = None,
         transport_factory: TransportFactory | None = None,
         connect_timeout_s: float = 2.0,
+        protocol_log_path: str | Path | None = None,
     ):
         self.dll_path = Path(dll_path)
         self.device_index = device_index
@@ -398,7 +485,17 @@ class NativeM231Backend:
         self._panel_tx_queue: list[tuple[bytes, str]] = []
         self._panel_tx_bitmap: bytes | None = None
         self._panel_next_frame_monotonic = 0.0
-        self._telemetry = MachineTelemetry(time.time())
+        self._telemetry = MachineTelemetry(time.time(), speed_mm_min=0.0)
+        self._protocol_trace = M231ProtocolTrace(protocol_log_path)
+
+    def __del__(self) -> None:
+        # Alguns consumidores mantêm o backend até o encerramento do processo
+        # sem chamar disconnect(); não deixe a alça do arquivo de diagnóstico
+        # aberta nesse caso. O transporte físico não é encerrado aqui.
+        try:
+            self._protocol_trace.close()
+        except (AttributeError, OSError):
+            pass
 
     @property
     def mode_name(self) -> str:
@@ -408,6 +505,7 @@ class NativeM231Backend:
         self._decoder = M231FrameDecoder()
         self._received_byte_count = 0
         self._received_preview.clear()
+        self._protocol_trace.open()
         with self._lock:
             # Reabrir/reconectar inicia uma sessao limpa: nenhum offset,
             # alvo de retorno ou velocidade manual atravessa a fronteira.
@@ -432,11 +530,17 @@ class NativeM231Backend:
                 force_kn=0.0,
                 position_mm=0.0,
                 displacement_mm=0.0,
+                speed_mm_min=0.0,
                 state=MachineState.OFFLINE,
                 hardware_connected=False,
                 alarm="",
             )
-            self.transport.open(self.device_index)
+            try:
+                self.transport.open(self.device_index)
+            except Exception as error:
+                self._trace("ERROR", operation="open", detail=repr(error))
+                self._protocol_trace.close()
+                raise
             if self.dll_path.name.lower().startswith("virtual_d2xx"):
                 reset_virtual_session = getattr(
                     self.transport, "reset_virtual_session", None
@@ -445,7 +549,7 @@ class NativeM231Backend:
                     reset_virtual_session()
             else:
                 # O TESTPro envia R pela mesma FTDI antes de ativar o painel.
-                self.transport.write(legacy_session_reset_frame())
+                self._transport_write(legacy_session_reset_frame(), "session_reset")
             if self.calibration.legacy_panel_enabled:
                 self._activate_legacy_panel()
         deadline = time.monotonic() + self.connect_timeout_s
@@ -463,6 +567,7 @@ class NativeM231Backend:
                 return
             time.sleep(0.01)
         self.transport.close()
+        self._trace("CONNECT_TIMEOUT", bytes_received=self._received_byte_count)
         if self._received_byte_count:
             preview = self._received_preview.hex(" ")
             detail = (
@@ -471,10 +576,13 @@ class NativeM231Backend:
             )
         else:
             detail = "Nenhum byte foi recebido da controladora."
-        raise TimeoutError(
+        error = TimeoutError(
             "A FTDI abriu, mas a controladora M231 nao enviou telemetria valida. "
             + detail
         )
+        self._trace("ERROR", operation="connect", detail=str(error))
+        self._protocol_trace.close()
+        raise error
 
     def disconnect(self) -> None:
         with self._lock:
@@ -492,11 +600,30 @@ class NativeM231Backend:
                 state=MachineState.OFFLINE,
                 hardware_connected=False,
             )
+        self._protocol_trace.close()
+
+    def _trace(self, event: str, **fields: object) -> None:
+        self._protocol_trace.write(event, **fields)
+
+    def _transport_write(self, payload: bytes, operation: str) -> int:
+        self._trace(
+            "TX",
+            operation=operation,
+            length=len(payload),
+            hex=payload.hex(" "),
+        )
+        try:
+            written = self.transport.write(payload)
+        except Exception as error:
+            self._trace("ERROR", operation=f"TX:{operation}", detail=repr(error))
+            raise
+        return written
 
     def _activate_legacy_panel(self) -> None:
         """Seleciona o painel antes da primeira leitura de telemetria."""
-        self.transport.write(
-            legacy_panel_init_frame(self.calibration.legacy_panel_meter_id)
+        self._transport_write(
+            legacy_panel_init_frame(self.calibration.legacy_panel_meter_id),
+            "panel_init",
         )
         self._panel_initialized = True
         self._panel_next_frame_monotonic = (
@@ -530,7 +657,7 @@ class NativeM231Backend:
                 raise ValueError(f"Unidade de carga inválida: {unit}")
             self._display_unit = unit
             if self.transport.is_open:
-                self.transport.write(display_unit_frame(unit))
+                self._transport_write(display_unit_frame(unit), "display_unit")
                 if self._raw is not None and self.calibration.legacy_panel_enabled:
                     force, position, _displacement = self._engineering_values(self._raw)
                     self._send_legacy_panel(
@@ -544,16 +671,22 @@ class NativeM231Backend:
         if not self.transport.is_open:
             raise RuntimeError("A controladora M231 nao esta conectada.")
         first, second = motion_frames(speed_mm_min)
-        self.transport.write(first)
-        self.transport.write(second)
+        self._transport_write(first, "motion_primary")
+        self._transport_write(second, "motion_mirror")
         self._commanded_speed = float(speed_mm_min)
+        self._telemetry = replace(
+            self._telemetry,
+            timestamp=time.time(),
+            speed_mm_min=self._commanded_speed,
+        )
 
     def _engineering_values(
         self, raw: M231RawTelemetry
     ) -> tuple[float, float, float]:
-        if raw.status_1 & VIRTUAL_POSITION_ZERO_STATUS:
+        virtual_transport = self.dll_path.name.lower().startswith("virtual_d2xx")
+        if virtual_transport and raw.status_1 & VIRTUAL_POSITION_ZERO_STATUS:
             self._position_zero_counts = raw.encoder_counts
-        if raw.status_1 & VIRTUAL_FORCE_ZERO_STATUS:
+        if virtual_transport and raw.status_1 & VIRTUAL_FORCE_ZERO_STATUS:
             self._load_zero_counts = raw.load_counts
         if self._position_zero_counts is None:
             self._position_zero_counts = raw.encoder_counts
@@ -585,8 +718,13 @@ class NativeM231Backend:
         with self._lock:
             if not self.transport.is_open:
                 return False
-            chunk = self.transport.read_available()
+            try:
+                chunk = self.transport.read_available()
+            except Exception as error:
+                self._trace("ERROR", operation="RX", detail=repr(error))
+                raise
             if chunk:
+                self._trace("RX", length=len(chunk), hex=chunk.hex(" "))
                 self._received_byte_count += len(chunk)
                 preview_space = 64 - len(self._received_preview)
                 if preview_space > 0:
@@ -629,6 +767,7 @@ class NativeM231Backend:
                     force_kn=force,
                     position_mm=position,
                     displacement_mm=displacement,
+                    speed_mm_min=self._commanded_speed,
                     hardware_connected=True,
                 )
                 if self.calibration.legacy_panel_enabled:
@@ -641,7 +780,7 @@ class NativeM231Backend:
         if not self._panel_tx_queue or now < self._panel_next_frame_monotonic:
             return
         frame, frame_kind = self._panel_tx_queue.pop(0)
-        self.transport.write(frame)
+        self._transport_write(frame, f"panel_{frame_kind}")
         if frame_kind == "init":
             self._panel_initialized = True
             self._panel_next_frame_monotonic = (
@@ -716,6 +855,7 @@ class NativeM231Backend:
         self._telemetry = replace(
             self._telemetry,
             timestamp=time.time(),
+            speed_mm_min=self._commanded_speed,
             state=MachineState.STOPPED,
             alarm=reason,
         )
@@ -861,7 +1001,7 @@ class NativeM231Backend:
                 state=MachineState.STOPPED,
             )
             if self.dll_path.name.lower().startswith("virtual_d2xx"):
-                self.transport.write(virtual_zero_frame("position"))
+                self._transport_write(virtual_zero_frame("position"), "zero_position")
 
     def zero_force(self) -> None:
         self._read_hardware()
@@ -871,7 +1011,7 @@ class NativeM231Backend:
             self._load_zero_counts = self._raw.load_counts
             self._telemetry = replace(self._telemetry, force_kn=0.0)
             if self.dll_path.name.lower().startswith("virtual_d2xx"):
-                self.transport.write(virtual_zero_frame("force"))
+                self._transport_write(virtual_zero_frame("force"), "zero_force")
 
     def begin_test(self, traction_speed_mm_min: float | None = None) -> None:
         with self._lock:

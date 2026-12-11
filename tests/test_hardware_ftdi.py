@@ -70,7 +70,7 @@ class RecordingD2xxLibrary:
 
 class TestFtdiProbe(unittest.TestCase):
     def test_m231_uses_the_exact_connection_parameters(self):
-        # Parâmetros do protocolo FTDI da controladora.
+        # Parâmetros observados na inicialização do TESTPro legado.
         settings = D2xxConnectionSettings()
 
         self.assertEqual(853000, settings.baud_rate)
@@ -239,7 +239,7 @@ class TestFtdiProbe(unittest.TestCase):
         self.assertEqual((device,), result.devices)
         self.assertEqual([virtual.name], probed)
 
-    def test_emulator_is_selected_automatically_without_environment_variable(self):
+    def test_physical_dll_remains_default_without_explicit_virtual_mode(self):
         process_bits = struct.calcsize("P") * 8
         machine = 0x8664 if process_bits == 64 else 0x014C
         with tempfile.TemporaryDirectory() as directory:
@@ -251,16 +251,16 @@ class TestFtdiProbe(unittest.TestCase):
             device = FtdiDevice(0, "A501GR6Y", "M231 virtual", 5, 0, 0, 0)
 
             def fake_probe(path):
-                if Path(path).name == virtual.name:
-                    return FtdiProbeResult(True, (device,), "emulador", Path(path))
-                raise AssertionError("a DLL fisica nao deve ser sondada com o emulador ativo")
+                if Path(path).name == physical.name:
+                    return FtdiProbeResult(True, (device,), "maquina real", Path(path))
+                raise AssertionError("a DLL virtual nao deve ser sondada sem opt-in")
 
             with patch.dict("os.environ", {}, clear=True), patch(
                 "m231pro.hardware.ftdi._virtual_d2xx_is_active", return_value=True
             ), patch("m231pro.hardware.ftdi.probe_ftdi", side_effect=fake_probe):
                 result = probe_project_ftdi(root)
 
-        self.assertEqual(virtual.name, result.dll_path.name)
+        self.assertEqual(physical.name, result.dll_path.name)
         self.assertEqual((device,), result.devices)
 
     def test_virtual_dll_wins_when_physical_dll_has_no_device(self):

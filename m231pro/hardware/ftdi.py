@@ -28,6 +28,61 @@ VIRTUAL_MAGIC = 0x3233314D
 VIRTUAL_MODE_ENV = "M231PRO_HARDWARE_MODE"
 FT_OPEN_BY_SERIAL_NUMBER = 1
 
+# Contrato de compatibilidade observado na FTD2XX.DLL que acompanha o
+# TESTPro original. Os nomes decorados _@N são aliases x86 dos mesmos
+# símbolos e não representam funções adicionais.
+ORIGINAL_ANYTEST_D2XX_FUNCTIONS = (
+    "FT_Close",
+    "FT_ClrDtr",
+    "FT_ClrRts",
+    "FT_CreateDeviceInfoList",
+    "FT_CyclePort",
+    "FT_EE_ProgramEx",
+    "FT_EE_ReadEx",
+    "FT_EE_UARead",
+    "FT_EE_UASize",
+    "FT_EE_UAWrite",
+    "FT_EraseEE",
+    "FT_GetBitMode",
+    "FT_GetDeviceInfo",
+    "FT_GetDeviceInfoDetail",
+    "FT_GetDeviceString",
+    "FT_GetLatencyTimer",
+    "FT_GetModemStatus",
+    "FT_GetNumberOfDevices",
+    "FT_GetQueueStatus",
+    "FT_GetStatus",
+    "FT_ListDevices",
+    "FT_Open",
+    "FT_OpenByDescription",
+    "FT_OpenByIndex",
+    "FT_OpenBySerialNumber",
+    "FT_OpenEx",
+    "FT_Purge",
+    "FT_Read",
+    "FT_Read_Bytes",
+    "FT_Read_String",
+    "FT_ResetDevice",
+    "FT_SetBaudRate",
+    "FT_SetBitMode",
+    "FT_SetBreakOff",
+    "FT_SetBreakOn",
+    "FT_SetChars",
+    "FT_SetDataCharacteristics",
+    "FT_SetDeadmanTimeout",
+    "FT_SetDivisor",
+    "FT_SetDtr",
+    "FT_SetEventNotification",
+    "FT_SetFlowControl",
+    "FT_SetLatencyTimer",
+    "FT_SetRts",
+    "FT_SetTimeouts",
+    "FT_SetUSBParameters",
+    "FT_Write",
+    "FT_Write_Bytes",
+    "FT_Write_String",
+)
+
 
 @dataclass(frozen=True)
 class FtdiDevice:
@@ -50,9 +105,8 @@ class FtdiProbeResult:
 
 @dataclass(frozen=True)
 class D2xxConnectionSettings:
-    # Parâmetros validados no protocolo FTDI da controladora.
-    # O baud e carregado como 0x000D0408 == 853000; nao substituir pelo
-    # valor UART comum de 921600 nem ajustar estes parametros por tentativa.
+    # Parâmetros observados na inicialização do TESTPro legado (bo+a::v).
+    # O valor validado da controladora e 853000; nao substituir por baud UART comum.
     baud_rate: int = 853000
     word_length: int = 8
     stop_bits: int = 0
@@ -73,6 +127,100 @@ class D2xxConnectionSettings:
 class D2xxLibrary(Protocol):
     FT_CreateDeviceInfoList: object
     FT_GetDeviceInfoDetail: object
+
+
+def _bind_d2xx_function(library: object, name: str, argtypes: list[object], restype: object) -> None:
+    """Configura uma função D2XX quando ela existe nesta revisão da DLL."""
+    function = getattr(library, name, None)
+    if function is None:
+        return
+    function.argtypes = argtypes
+    function.restype = restype
+
+
+def bind_original_anytest_d2xx_api(library: object) -> tuple[str, ...]:
+    """Expõe, com assinaturas ctypes, o contrato usado pelo TESTPro legado.
+
+    Revisões antigas da D2XX não exportam todos os símbolos modernos. Por isso
+    a função é tolerante: configura o que a DLL oferece e retorna exatamente a
+    interseção disponível. O caminho de aquisição usa somente as funções
+    necessárias, mas os demais símbolos ficam disponíveis para diagnóstico,
+    painel e compatibilidade com instalações antigas.
+    """
+    c_void_p = ctypes.c_void_p
+    c_u32 = ctypes.c_uint32
+    c_i32 = ctypes.c_int32
+    c_u16 = ctypes.c_uint16
+    c_u8 = ctypes.c_ubyte
+    c_char_p = ctypes.c_char_p
+    p_u32 = ctypes.POINTER(c_u32)
+    p_i32 = ctypes.POINTER(c_i32)
+    p_u8 = ctypes.POINTER(c_u8)
+    p_void_p = ctypes.POINTER(c_void_p)
+    p_char_p = ctypes.POINTER(c_char_p)
+    p_void = ctypes.c_void_p
+    status = c_u32
+    handle = c_void_p
+    signatures: dict[str, tuple[list[object], object]] = {
+        "FT_Close": ([handle], status),
+        "FT_ClrDtr": ([handle], status),
+        "FT_ClrRts": ([handle], status),
+        "FT_CreateDeviceInfoList": ([p_u32], status),
+        "FT_CyclePort": ([handle], status),
+        "FT_EE_ProgramEx": ([handle, p_void, c_char_p, c_char_p, c_char_p, c_char_p], status),
+        "FT_EE_ReadEx": ([handle, p_void, c_char_p, c_char_p, c_char_p, c_char_p], status),
+        "FT_EE_UARead": ([handle, p_u8, c_u32, p_u32], status),
+        "FT_EE_UASize": ([handle, p_u32], status),
+        "FT_EE_UAWrite": ([handle, p_u8, c_u32], status),
+        "FT_EraseEE": ([handle], status),
+        "FT_GetBitMode": ([handle, p_u8], status),
+        "FT_GetDeviceInfo": ([handle, p_u32, p_u32, p_void, p_void, p_void], status),
+        "FT_GetDeviceInfoDetail": ([c_u32, p_u32, p_u32, p_u32, p_u32, p_void, p_void, p_void_p], status),
+        "FT_GetDeviceString": ([c_i32, p_char_p, c_i32], status),
+        "FT_GetLatencyTimer": ([handle, p_u8], status),
+        "FT_GetModemStatus": ([handle, p_u32], status),
+        "FT_GetNumberOfDevices": ([p_i32, p_char_p, c_i32], status),
+        "FT_GetQueueStatus": ([handle, p_u32], status),
+        "FT_GetStatus": ([handle, p_u32, p_u32, p_u32], status),
+        "FT_ListDevices": ([p_void, p_void, c_u32], status),
+        "FT_Open": ([c_i32, p_void_p], status),
+        "FT_OpenByDescription": ([p_char_p, c_i32, p_void_p], status),
+        "FT_OpenByIndex": ([c_i32, p_void_p], status),
+        "FT_OpenBySerialNumber": ([p_char_p, c_i32, p_void_p], status),
+        "FT_OpenEx": ([p_void, c_u32, p_void_p], status),
+        "FT_Purge": ([handle, c_u32], status),
+        "FT_Read": ([handle, p_void, c_u32, p_u32], status),
+        "FT_Read_Bytes": ([c_i32, p_u8, c_i32, p_i32], status),
+        "FT_Read_String": ([c_i32, c_char_p, c_i32, p_i32], status),
+        "FT_ResetDevice": ([handle], status),
+        "FT_SetBaudRate": ([handle, c_u32], status),
+        "FT_SetBitMode": ([handle, c_u8, c_u8], status),
+        "FT_SetBreakOff": ([handle], status),
+        "FT_SetBreakOn": ([handle], status),
+        "FT_SetChars": ([handle, c_u8, c_u8, c_u8], status),
+        "FT_SetDataCharacteristics": ([handle, c_u8, c_u8, c_u8], status),
+        "FT_SetDeadmanTimeout": ([handle, c_u32], status),
+        "FT_SetDivisor": ([handle, c_u32], status),
+        "FT_SetDtr": ([handle], status),
+        "FT_SetEventNotification": ([handle, c_u32, p_void], status),
+        "FT_SetFlowControl": ([handle, c_u16, c_u8, c_u8], status),
+        "FT_SetLatencyTimer": ([handle, c_u8], status),
+        "FT_SetRts": ([handle], status),
+        "FT_SetTimeouts": ([handle, c_u32, c_u32], status),
+        "FT_SetUSBParameters": ([handle, c_u32, c_u32], status),
+        "FT_Write": ([handle, p_void, c_u32, p_u32], status),
+        "FT_Write_Bytes": ([c_i32, p_u8, c_i32, p_i32], status),
+        "FT_Write_String": ([c_i32, c_char_p, c_i32, p_i32], status),
+    }
+    available: list[str] = []
+    for name in ORIGINAL_ANYTEST_D2XX_FUNCTIONS:
+        signature = signatures[name]
+        function = getattr(library, name, None)
+        if function is None:
+            continue
+        _bind_d2xx_function(library, name, *signature)
+        available.append(name)
+    return tuple(available)
 
 
 def pe_bitness(path: str | Path) -> int | None:
@@ -349,7 +497,10 @@ def probe_project_ftdi(driver_root: str | Path) -> FtdiProbeResult:
     # alvo da sessão automaticamente. Assim os testes virtuais funcionam sem
     # exigir uma variável de ambiente; no PC da máquina física, sem emulador,
     # o caminho físico continua sendo o padrão.
-    virtual_mode = configured_mode == "virtual" or virtual_active
+    # A máquina real é sempre o padrão. A simples existência de um
+    # mapeamento virtual, inclusive um resto de uma sessão anterior, não pode
+    # desviar a conexão física; o modo virtual exige opt-in explícito.
+    virtual_mode = configured_mode == "virtual"
 
     if virtual_mode and virtual_active:
         if pe_bitness(virtual_path) == process_bits:
@@ -369,7 +520,7 @@ def probe_project_ftdi(driver_root: str | Path) -> FtdiProbeResult:
             virtual_path,
         )
 
-    if virtual_active:
+    if configured_mode == "virtual" and virtual_active:
         return FtdiProbeResult(
             False,
             (),
@@ -379,19 +530,8 @@ def probe_project_ftdi(driver_root: str | Path) -> FtdiProbeResult:
 
     physical_path = find_compatible_d2xx(root)
     if physical_path is not None:
-        physical_result = probe_ftdi(physical_path)
-        physical_is_virtual_enumeration = bool(physical_result.devices) and all(
-            not device.serial_number and not device.description
-            for device in physical_result.devices
-        )
-        if (
-            physical_result.devices
-            and not physical_is_virtual_enumeration
-        ) or not _virtual_d2xx_is_active():
-            return physical_result
-
-    if physical_path is not None:
         return probe_ftdi(physical_path)
+
     return FtdiProbeResult(
         False,
         (),
@@ -413,6 +553,7 @@ class D2xxTransport:
         self.serial_number = serial_number or ""
         self._library = None
         self._handle = ctypes.c_void_p()
+        self.available_functions: tuple[str, ...] = ()
 
     @property
     def is_open(self) -> bool:
@@ -432,6 +573,7 @@ class D2xxTransport:
             library = getattr(ctypes, "WinDLL")(str(self.dll_path))
         except (AttributeError, OSError) as error:
             raise RuntimeError(f"Nao foi possivel carregar a D2XX: {error}") from error
+        self.available_functions = bind_original_anytest_d2xx_api(library)
         library.FT_Open.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
         library.FT_Open.restype = ctypes.c_uint32
         if hasattr(library, "FT_OpenEx"):

@@ -1,5 +1,8 @@
 param(
-    [string]$Python = ""
+    [string]$Python = "",
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^M231v[0-9]+$')]
+    [string]$Version
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,9 +11,9 @@ $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 if ([string]::IsNullOrWhiteSpace($Python)) {
     $Python = "C:\Users\Merotec\Desktop\Merotec_IDE\venv\Scripts\python.exe"
 }
-$Spec = Join-Path $ProjectRoot "M231Pro-Primeira-Versao.spec"
+$Spec = Join-Path $ProjectRoot "M231.spec"
 $ReleaseRoot = Join-Path $ProjectRoot "release"
-$PackageName = "M231Pro-Primeira-Versao"
+$PackageName = $Version
 $BuiltPackageRoot = Join-Path $ReleaseRoot $PackageName
 $DriverPath = Join-Path $ProjectRoot "driver\ftd2xx.dll"
 $Driver64Path = Join-Path $ProjectRoot "driver\ftd2xx64.dll"
@@ -42,6 +45,7 @@ if (-not (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
 
 New-Item -ItemType Directory -Path $ReleaseRoot -Force | Out-Null
 
+$env:M231_RELEASE_NAME = $PackageName
 & $Python -m PyInstaller `
     --clean `
     --noconfirm `

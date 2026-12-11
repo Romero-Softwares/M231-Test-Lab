@@ -95,6 +95,32 @@ Na máquina física, a carga não é zerada automaticamente ao conectar: isso
 preserva uma pré-carga já aplicada na célula. Use **Zerar carga** somente com a
 célula na condição de tara desejada.
 
+## Rastreio da comunicação física
+
+Antes do primeiro ensaio na máquina, a aplicação captura a conversa bruta com a
+controladora sem alterar o protocolo. Ao abrir o executável, o arquivo padrão
+`m231-comunicacao.log` é criado ao lado dele. Para escolher outro caminho,
+defina `M231_PROTOCOL_LOG`, por exemplo:
+
+```powershell
+$env:M231_PROTOCOL_LOG = "$PWD\tmp\m231-v6-comunicacao.log"
+python main.py
+```
+
+O arquivo é intencionalmente enxuto: registra somente os bytes enviados (`TX`)
+e recebidos (`RX`) em hexadecimal, com tamanho e operação. O campo `hex` é a
+evidência exata para comparar delimitador `0D`, comando, tamanho e codificação
+7-bit. Em falhas de transporte ou de conexão, registra também um evento
+`ERROR`/`CONNECT_TIMEOUT`; não registra ciclo de vida da aplicação, parâmetros
+FTDI nem uma segunda cópia dos valores já presentes no quadro bruto.
+O rastreio fica ativo por padrão; a variável apenas redireciona o arquivo.
+
+Para o teste físico, salve também o arquivo inteiro após uma conexão bem-sucedida
+e após reproduzir o defeito. Não altere baud, paridade, painel ou cabos entre as
+duas capturas; assim é possível separar falha de abertura FTDI, ausência de RX,
+quadro incompatível, telemetria válida com escalas incorretas e problema de
+atualização do painel.
+
 O codec do protocolo, os quadros de movimento, a telemetria fragmentada, a parada
 no alvo, o limite de carga e os fluxos offline são testáveis sem a máquina. A
 confirmação final de escalas, polaridade, fins de curso, emergência e resposta dos
@@ -106,32 +132,26 @@ O pacote Windows inclui as DLLs D2XX física e virtual nas arquiteturas x86 (32
 bits) e x64 (64 bits). O pacote x86 deve ser gerado com Python/PyInstaller x86;
 adicionar uma DLL x86 a um executável x64 não transforma o aplicativo em 32 bits.
 
-O script identifica a arquitetura do interpretador usado e produz:
+Cada nova compilação deve receber uma versão explícita no formato `M231vN`.
+A release atual desta linha é a `M231v6`; portanto, a próxima compilação deve
+usar `M231v7`. Esse identificador é usado no EXE, na pasta do pacote e no ZIP;
+não use mais o nome “Primeira-Versao”. O número deve avançar a cada nova
+versão compilada.
 
-- `release/M231Pro-Primeira-Versao-Windows-x32.zip` com Python x86;
-- `release/M231Pro-Primeira-Versao-Windows-x64.zip` com Python x64.
-
-As releases atualmente versionadas foram geradas e verificadas nas duas
-arquiteturas:
-
-- x86/32-bit: `M231Pro-Primeira-Versao-Windows-x32.zip`, gerada com Python
-  32-bit e confirmada como executável PE x86;
-- x64/64-bit: `M231Pro-Primeira-Versao-Windows-x64.zip`, gerada com Python
-  64-bit e confirmada como executável PE x64.
-
-Os hashes SHA-256 publicados para conferência são `D617B2D4ECE90BD55A7BDF419D4328FAA5D498C56EE4D2FB96DACF6ADE0B2281`
-para x86 e `5D61933F3AD888B56492ADA74AAB8007E8296B55122A648B4F988347FFBD9B3D`
-para x64.
+O script identifica a arquitetura do interpretador usado e produz, por exemplo,
+`release/M231v7-Windows-x64.zip` com Python x64.
 
 Para gerar uma arquitetura específica, execute o script com o interpretador
 correspondente:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build_release.ps1 -Python C:\caminho\python-x86\python.exe
-powershell -ExecutionPolicy Bypass -File .\build_release.ps1 -Python C:\caminho\python-x64\python.exe
+powershell -ExecutionPolicy Bypass -File .\build_release.ps1 -Version M231v7 -Python C:\caminho\python-x86\python.exe
+powershell -ExecutionPolicy Bypass -File .\build_release.ps1 -Version M231v7 -Python C:\caminho\python-x64\python.exe
 ```
 
-O build valida a presença das quatro DLLs e exibe o SHA-256 do ZIP gerado.
+O build valida a presença das quatro DLLs e exibe o SHA-256 do ZIP gerado. O
+roteiro de execução é: escolher o próximo `M231vN`, compilar cada arquitetura,
+validar o pacote e publicar o hash correspondente.
 
 ## Testes automatizados
 

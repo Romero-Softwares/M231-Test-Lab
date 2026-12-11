@@ -26,6 +26,7 @@ class MachineTelemetry:
     force_kn: float = 0.0
     position_mm: float = 0.0
     displacement_mm: float = 0.0
+    speed_mm_min: float = 0.0
     elapsed_s: float = 0.0
     state: MachineState = MachineState.OFFLINE
     hardware_connected: bool = False
@@ -100,6 +101,7 @@ class LocalMachineBackend:
                     timestamp=time.time(),
                     position_mm=position,
                     displacement_mm=position,
+                    speed_mm_min=self._velocity_mm_s * 60.0,
                     state=state,
                 )
                 if (
@@ -119,7 +121,11 @@ class LocalMachineBackend:
             self._velocity_mm_s = direction * speed_mm_min / 60.0
             state = MachineState.JOG_UP if direction > 0 else MachineState.JOG_DOWN
             self._telemetry = replace(
-                self._telemetry, timestamp=time.time(), state=state, alarm=""
+                self._telemetry,
+                timestamp=time.time(),
+                speed_mm_min=direction * speed_mm_min,
+                state=state,
+                alarm="",
             )
 
     def return_position(self, target_position_mm: float, speed_mm_min: float) -> None:
@@ -142,6 +148,7 @@ class LocalMachineBackend:
             self._telemetry = replace(
                 self._telemetry,
                 timestamp=time.time(),
+                speed_mm_min=self._velocity_mm_s * 60.0,
                 state=state,
                 alarm="",
             )
@@ -155,6 +162,7 @@ class LocalMachineBackend:
                 timestamp=time.time(),
                 position_mm=0.0,
                 displacement_mm=0.0,
+                speed_mm_min=0.0,
             )
 
     def zero_force(self) -> None:
@@ -236,6 +244,7 @@ class LocalMachineBackend:
                 force_kn=sample.force_kn - self._force_zero_kn,
                 position_mm=sample.position_mm,
                 displacement_mm=sample.displacement_mm,
+                speed_mm_min=0.0,
                 elapsed_s=sample.time_s,
                 state=state,
                 hardware_connected=False,
@@ -256,14 +265,19 @@ class LocalMachineBackend:
         with self._lock:
             self._velocity_mm_s = 0.0
             self._return_target_absolute_mm = None
-            self._telemetry = replace(self._telemetry, state=MachineState.IDLE)
+            self._telemetry = replace(
+                self._telemetry, speed_mm_min=0.0, state=MachineState.IDLE
+            )
 
     def stop(self) -> None:
         with self._lock:
             self._velocity_mm_s = 0.0
             self._return_target_absolute_mm = None
             self._telemetry = replace(
-                self._telemetry, timestamp=time.time(), state=MachineState.STOPPED
+                self._telemetry,
+                timestamp=time.time(),
+                speed_mm_min=0.0,
+                state=MachineState.STOPPED,
             )
 
     def emergency_stop(self, reason: str) -> None:
@@ -273,6 +287,7 @@ class LocalMachineBackend:
             self._telemetry = replace(
                 self._telemetry,
                 timestamp=time.time(),
+                speed_mm_min=0.0,
                 state=MachineState.ALARM,
                 alarm=reason,
             )

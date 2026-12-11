@@ -1,5 +1,9 @@
+import os
 import struct
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from m231pro.hardware.backend import LocalMachineBackend, MachineState
 from m231pro.core.simulation import Sample
@@ -7,6 +11,7 @@ from m231pro.hardware.m231 import (
     M231Calibration,
     M231FrameDecoder,
     NativeM231Backend,
+    start_application_protocol_trace,
     decode_7bit_block,
     encode_command,
     legacy_panel_data_frames,
@@ -265,6 +270,62 @@ class TestM231Protocol(unittest.TestCase):
 
         with self.assertRaisesRegex(TimeoutError, "62 61 64 2d 66 72 61 6d 65 0d"):
             backend.connect()
+
+    def test_protocol_trace_captures_only_raw_io(self):
+        transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
+        with tempfile.TemporaryDirectory() as temporary:
+            log_path = Path(temporary) / "m231-protocol.log"
+            backend = NativeM231Backend(
+                "unused.dll",
+                calibration=M231Calibration(encoder_mm_per_count=0.01),
+                transport_factory=lambda _path, _settings: transport,
+                connect_timeout_s=0.1,
+                protocol_log_path=log_path,
+            )
+
+            backend.connect()
+            backend.jog(1, 60.0)
+            backend.disconnect()
+
+            trace = log_path.read_text(encoding="utf-8")
+            self.assertIn("TX operation=session_reset", trace)
+            self.assertIn("RX length=", trace)
+            self.assertIn("hex=7f", trace)
+            self.assertIn("TX operation=motion_primary", trace)
+            self.assertNotIn("TX_OK", trace)
+            self.assertNotIn("FRAME_TELEMETRY", trace)
+            self.assertNotIn("FTDI_SETTINGS", trace)
+
+    def test_application_start_creates_protocol_log_immediately(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            log_path = Path(temporary) / "m231-comunicacao.log"
+            with patch.dict(os.environ, {"M231_PROTOCOL_LOG": str(log_path)}):
+                trace = start_application_protocol_trace()
+                self.assertTrue(log_path.is_file())
+                trace.close()
+
+            contents = log_path.read_text(encoding="utf-8")
+            self.assertEqual("", contents)
+
+    def test_entrypoint_opens_and_closes_protocol_trace_around_application(self):
+        import main as entrypoint
+
+        events = []
+
+        class FakeTrace:
+            def close(self):
+                events.append("close")
+
+        class FakeApp:
+            def mainloop(self):
+                events.append("mainloop")
+
+        with patch.object(entrypoint, "start_application_protocol_trace", return_value=FakeTrace()) as start:
+            with patch.object(entrypoint, "TestProLabApp", return_value=FakeApp()):
+                entrypoint.main()
+
+        start.assert_called_once_with()
+        self.assertEqual(["mainloop", "close"], events)
 
     def test_native_backend_connects_reads_and_controls_without_executable(self):
         transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
@@ -542,6 +603,33 @@ class TestM231Protocol(unittest.TestCase):
 
         transport.received.extend(telemetry_frame(encoder=-720))
         self.assertAlmostEqual(1.0, backend.telemetry().position_mm)
+
+    def test_physical_status_bits_do_not_rezero_measurements(self):
+        transport = FakeTransport(telemetry_frame(load=1000, encoder=1000))
+        backend = NativeM231Backend(
+            "unused.dll",
+            calibration=M231Calibration(
+                auto_zero_on_connect=False,
+                encoder_mm_per_count=0.01,
+                load_capacity_kn=100.0,
+                load_adjustment_positive=1.0,
+                load_adjustment_negative=1.0,
+            ),
+            transport_factory=lambda _path, _settings: transport,
+            connect_timeout_s=0.1,
+        )
+        backend.connect()
+        transport.received.extend(
+            telemetry_frame(load=100_000, encoder=2_000, status=(0xC0, 0, 0, 0))
+        )
+
+        telemetry = backend.telemetry()
+
+        self.assertAlmostEqual(
+            100_000 / 8_388_592 * 1.05 * 100.0,
+            telemetry.force_kn,
+        )
+        self.assertAlmostEqual(10.0, telemetry.position_mm)
 
     def test_force_limit_stops_machine_in_backend(self):
         transport = FakeTransport(telemetry_frame(load=0, encoder=0))
