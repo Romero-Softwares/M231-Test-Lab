@@ -91,11 +91,45 @@ telemetria válida antes de habilitar o controle. Movimento, parada, zeragem,
 retorno, aquisição e intertravamentos usam o protocolo binário nativo da
 controladora.
 
-Na máquina física, a carga não é zerada automaticamente ao conectar: isso
-preserva uma pré-carga já aplicada na célula. Use **Zerar carga** somente com a
-célula na condição de tara desejada.
+O M231Pro usa a D2XX original da FTDI para enumerar o USB do Windows.
+Mantenha uma única controladora reconhecida conectada. A aplicação abre a
+controladora pelo número de série quando disponível e aguarda a mesma série
+na reconexão. Um adaptador FTDI genérico não basta para iniciar a sessão.
 
-## Rastreio da comunicação física
+## Validar o M231Pro no mesmo USB do TESTPro
+
+Feche o TESTPro e deixe apenas o conversor USB da bancada conectado.
+O [driver USB do emulador](usb_machine_emulator/README.md) precisa estar
+instalado e ativo. Inicie o painel na raiz do projeto.
+
+```powershell
+$env:M231_ENABLE_PHYSICAL_USB = "1"
+python -m usb_machine_emulator.run --ensaio compressao
+```
+
+Para tração, use `tracao_pino` ou `tracao_mola`. Em outro terminal, execute
+`python main.py` ou abra o executável do pacote Windows. A conexão automática
+leva alguns segundos. Aguarde **Conexão OK** antes de iniciar o ensaio.
+
+O Windows deve enumerar a controladora como `M223Pro` (na bancada, série
+`A501GR6Y`). Se o painel abrir apenas o canal de memória compartilhada, o
+M231Pro continuará offline. A antiga variável `M231PRO_HARDWARE_MODE` deixou
+de selecionar o canal. Para testar, mantenha a máquina de produção desconectada.
+
+O perfil `M223Pro` exige identificação `A`, confirmação de `0x2302` por `F` e
+uma amostra nova com checksum válido. Os três corpos de prova usam essa
+sequência. A tara é local e o painel recebe as unidades e os valores pelos
+quadros `H` e `G`. A reconexão conserva a pré-carga e toma a posição atual
+como origem. Use **Zerar carga** somente na condição de tara desejada.
+
+A posição vem do quarto inteiro, a 0,0000234 mm por contagem. A descida é
+negativa no eixo interno e positiva no visor de compressão. A calibração de
+carga instalada vale para toda conexão (aproximadamente 65.879 contagens/kN).
+O modelo de referência gera 67.913 contagens/kN. Por isso, a indicação do
+M231Pro fica cerca de 3,09% acima da carga do modelo, além do arredondamento.
+A validação do protocolo não substitui a calibração da célula instalada.
+
+## Rastreio da comunicação USB
 
 Antes do primeiro ensaio na máquina, a aplicação captura a conversa bruta com a
 controladora sem alterar o protocolo. Ao abrir o executável, o arquivo padrão
@@ -128,18 +162,16 @@ sensores exige um ensaio assistido com o equipamento físico conectado.
 
 ## Releases Windows
 
-O pacote Windows inclui as DLLs D2XX física e virtual nas arquiteturas x86 (32
+O pacote Windows inclui as DLLs D2XX originais da FTDI nas arquiteturas x86 (32
 bits) e x64 (64 bits). O pacote x86 deve ser gerado com Python/PyInstaller x86;
 adicionar uma DLL x86 a um executável x64 não transforma o aplicativo em 32 bits.
 
 Cada nova compilação deve receber uma versão explícita no formato `M231vN`.
-A release atual desta linha é a `M231v6`; portanto, a próxima compilação deve
-usar `M231v7`. Esse identificador é usado no EXE, na pasta do pacote e no ZIP;
-não use mais o nome “Primeira-Versao”. O número deve avançar a cada nova
-versão compilada.
+O mesmo identificador aparece no EXE, na pasta do pacote e no ZIP.
+O número deve avançar a cada nova versão compilada.
 
 O script identifica a arquitetura do interpretador usado e produz, por exemplo,
-`release/M231v7-Windows-x64.zip` com Python x64.
+`release/M231v15-Windows-x64.zip` com Python x64.
 
 Para gerar uma arquitetura específica, execute o script com o interpretador
 correspondente:
@@ -149,7 +181,7 @@ powershell -ExecutionPolicy Bypass -File .\build_release.ps1 -Version M231v7 -Py
 powershell -ExecutionPolicy Bypass -File .\build_release.ps1 -Version M231v7 -Python C:\caminho\python-x64\python.exe
 ```
 
-O build valida a presença das quatro DLLs e exibe o SHA-256 do ZIP gerado. O
+O build valida a presença das duas DLLs FTDI e exibe o SHA-256 do ZIP gerado. O
 roteiro de execução é: escolher o próximo `M231vN`, compilar cada arquitetura,
 validar o pacote e publicar o hash correspondente.
 

@@ -4,6 +4,8 @@ from pathlib import Path
 project = Path(SPECPATH)
 proxy = project / "proxy" / "x86" / "FTD2XX.DLL"
 driver_root = project.parent / "driver"
+virtual_x86 = driver_root / "virtual_d2xx.dll"
+virtual_x64 = driver_root / "virtual_d2xx64.dll"
 
 a = Analysis(
     [str(project / "capture_launcher.py")],
@@ -13,6 +15,8 @@ a = Analysis(
         (str(proxy), "proxy/x86"),
         (str(driver_root / "ftd2xx.dll"), "driver"),
         (str(driver_root / "ftd2xx64.dll"), "driver"),
+        (str(virtual_x86), "driver"),
+        (str(virtual_x64), "driver"),
     ],
     hiddenimports=[],
     hookspath=[],

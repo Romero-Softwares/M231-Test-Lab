@@ -45,7 +45,7 @@ from m231pro.hardware.ftdi import (
     probe_project_ftdi,
     select_m231_device,
 )
-from m231pro.hardware.m231 import NativeM231Backend
+from m231pro.hardware.m231 import M231Calibration, NativeM231Backend
 from m231pro.i18n import available_languages, get_language, language_name, set_language, tr
 from remote_control.identity import machine_credential, station_id
 from remote_control.pairing import (
@@ -140,11 +140,14 @@ def machine_connection_presentation(
 ) -> tuple[str, str]:
     """Separa o estado da maquina da disponibilidade do sistema local."""
     if result is not None and result.devices:
+        selected = select_m231_device(result.devices)
+        if selected is None or selected.flags & FT_FLAGS_OPENED:
+            return tr("Máquina offline"), result.message
         return (tr("Conex\u00e3o OK"), tr("Conex\u00e3o OK"))
 
     diagnostic = result.message if result is not None else tr("Nenhuma maquina conectada.")
     return (
-        tr("MAQUINA OFFLINE - sistema disponivel"),
+        tr("MÁQUINA OFFLINE - sistema disponível"),
         f"{diagnostic} {tr('O sistema continua funcionando normalmente em modo local.')}",
     )
 
@@ -160,6 +163,17 @@ def current_machine_connection_presentation(machine: object | None) -> tuple[str
 def remaining_delay_ms(sample_time_s: float, started_at: float, now: float) -> int:
     """Retorna quanto falta para exibir uma amostra no tempo real correto."""
     return max(0, math.ceil((started_at + sample_time_s - now) * 1000))
+
+
+def format_acquisition_interval(program: TestProgram) -> str:
+    if program.specimen_type == "compressao":
+        return f"{program.acquisition_interval_mm:g} mm"
+    return f"{program.acquisition_interval_s:g} s"
+
+
+def format_distance_mm(value: float) -> str:
+    number = f"{value:.2f}".replace(".", ",")
+    return "0,00 mm" if number == "-0,00" else f"{number} mm"
 
 
 def format_csv_number(value: float) -> str:
@@ -510,8 +524,10 @@ class TestProLabApp(tk.Tk):
         self.run_list_tree: ttk.Treeview | None = None
         self._session_runs: list[dict[str, object]] = []
         self._current_run_started_at = ""
+        self._current_run_started_at_epoch = 0.0
         self._current_run_finished_at = ""
         self._auto_connect_job: str | None = None
+        self._controller_serial: str | None = None
         self._connection_poll_job: str | None = None
         self._connection_thread: threading.Thread | None = None
         self._connection_results: queue.Queue[HardwareConnectionAttempt] = queue.Queue()
@@ -816,14 +832,14 @@ class TestProLabApp(tk.Tk):
         settings_summary = ttk.LabelFrame(left, text=tr("Configuração atual"), padding=8)
         settings_summary.pack(fill="x")
         self.settings_summary_var = tk.StringVar()
-        ttk.Label(settings_summary, textvariable=self.settings_summary_var, justify="left").pack(
-            side="left", fill="x", expand=True
-        )
         ttk.Button(
             settings_summary,
             text=tr("Abrir configurações"),
             command=self._show_test_settings,
         ).pack(side="right", padx=(10, 0))
+        summary = ttk.Label(settings_summary, textvariable=self.settings_summary_var, width=1, justify="left")
+        summary.pack(side="left", fill="x", expand=True)
+        summary.bind("<Configure>", lambda event: summary.configure(wraplength=max(1, event.width - 4)))
 
         presets = ttk.Frame(left, padding=(0, 8))
         presets.pack(fill="x")
@@ -838,8 +854,8 @@ class TestProLabApp(tk.Tk):
             text=tr("Cíclico"),
             command=lambda: self._apply_template(cyclic_template()),
         ).pack(side="left", padx=5)
-        ttk.Button(presets, text=tr("Tracao pino"), command=lambda: self._apply_template(traction_pin_template())).pack(side="left", padx=5)
-        ttk.Button(presets, text=tr("Tracao mola"), command=lambda: self._apply_template(traction_spring_template())).pack(side="left", padx=5)
+        ttk.Button(presets, text=tr("Tração — pino"), command=lambda: self._apply_template(traction_pin_template())).pack(side="left", padx=5)
+        ttk.Button(presets, text=tr("Tração — mola"), command=lambda: self._apply_template(traction_spring_template())).pack(side="left", padx=5)
         self.steps_button_var = tk.StringVar(value=tr("Etapas programadas"))
         ttk.Button(
             presets,
@@ -1951,11 +1967,11 @@ class TestProLabApp(tk.Tk):
         if "settings_summary_var" in self.__dict__:
             specimen = self.program.specimen_type or "compressao"
             self.settings_summary_var.set(
-                tr("{name}  |  Corpo de prova: {specimen}  |  Duração: {duration}  |  Aquisição: {interval} s").format(
+                tr("{name}  |  Corpo de prova: {specimen}  |  Duração: {duration}  |  Aquisição: {interval}").format(
                     name=self.program.name,
                     specimen=specimen_label(specimen),
                     duration=format_duration_display(self.program.duration_h),
-                    interval=f"{self.program.acquisition_interval_s:g}",
+                    interval=format_acquisition_interval(self.program),
                 )
             )
         if "force_var" in self.__dict__:
@@ -2306,6 +2322,7 @@ class TestProLabApp(tk.Tk):
                 )
                 else None
             )
+            self._current_run_started_at_epoch = time.time()
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
             messagebox.showerror(tr("Não foi possível iniciar"), str(error))
             return
@@ -2322,6 +2339,10 @@ class TestProLabApp(tk.Tk):
         self._started_monotonic = time.monotonic()
         self._pause_started_monotonic = None
         self._current_run_started_at = datetime.now(timezone.utc).isoformat()
+        # O primeiro callback pode ocorrer antes da próxima leitura da thread
+        # física. Não deixe uma telemetria parada da sessão anterior encerrar
+        # o ensaio recém-iniciado.
+        self._last_machine_telemetry = None
         self._current_run_finished_at = ""
         self._remote_run_id = self.__dict__.get("_remote_next_run_id", "") or secrets.token_hex(16)
         self._remote_next_run_id = ""
@@ -2338,7 +2359,7 @@ class TestProLabApp(tk.Tk):
         self._update_current_run_row()
         if getattr(self.machine.backend, "is_physical", False):
             self.status_var.set(
-                tr("Ensaio físico em execução via {mode}; carga e posição vêm da telemetria M231.").format(
+                tr("Ensaio em execução via {mode}. Carga e posição vêm da telemetria M231.").format(
                     mode=self.machine.mode_name
                 )
             )
@@ -2479,10 +2500,10 @@ class TestProLabApp(tk.Tk):
             sample.position_mm,
             self.program.specimen_type,
         )
-        self.position_var.set(f"{shown_position:.2f} mm".replace(".", ","))
-        self.displacement_var.set(
-            f"{displacement_for_display(self.program.initial_position_mm, sample.position_mm, sample.action, self.program.specimen_type):.2f} mm".replace(".", ",")
-        )
+        self.position_var.set(format_distance_mm(shown_position))
+        self.displacement_var.set(format_distance_mm(displacement_for_display(
+            self.program.initial_position_mm, sample.position_mm, sample.action, self.program.specimen_type
+        )))
         self.time_var.set(format_elapsed_display(sample.time_s))
         self.stage_var.set(
             format_stage_status(
@@ -2571,12 +2592,18 @@ class TestProLabApp(tk.Tk):
         self._start_hardware_connection()
 
     @staticmethod
-    def _attempt_hardware_connection() -> HardwareConnectionAttempt:
+    def _attempt_hardware_connection(*, expected_serial: str | None = None) -> HardwareConnectionAttempt:
         result = probe_project_ftdi(DRIVER_ROOT)
-        selected_device = select_m231_device(result.devices)
-        if selected_device is None or result.dll_path is None:
+        if not result.devices or result.dll_path is None:
             return HardwareConnectionAttempt(result)
-        if selected_device.flags & FT_FLAGS_OPENED:
+        selected_device = select_m231_device(result.devices)
+        if selected_device is None and not any(
+            device.flags & FT_FLAGS_OPENED for device in result.devices
+        ):
+            return HardwareConnectionAttempt(
+                result, error=RuntimeError("Conecte uma única controladora M223Pro ou M231.")
+            )
+        if selected_device is None or selected_device.flags & FT_FLAGS_OPENED:
             return HardwareConnectionAttempt(
                 result,
                 error=RuntimeError(
@@ -2584,19 +2611,21 @@ class TestProLabApp(tk.Tk):
                     "Feche TESTPro ou outro software que esteja usando a M231."
                 ),
             )
+        if expected_serial and selected_device.serial_number != expected_serial:
+            return HardwareConnectionAttempt(
+                result, error=RuntimeError(f"Aguardando a controladora de série {expected_serial}.")
+            )
+        calibration = (
+            M231Calibration.for_testpro()
+            if selected_device.description == "M223Pro"
+            else M231Calibration(auto_zero_on_connect=False, legacy_panel_enabled=True)
+        )
         backend = NativeM231Backend(
             result.dll_path,
             device_index=selected_device.index,
             device_serial_number=selected_device.serial_number or None,
+            calibration=calibration,
         )
-        calibration = getattr(backend, "calibration", None)
-        if calibration is not None:
-            backend.calibration = replace(
-                calibration,
-                auto_zero_on_connect=False,
-                legacy_panel_enabled=True,
-                legacy_panel_meter_id=3,
-            )
         try:
             backend.connect()
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
@@ -2614,7 +2643,7 @@ class TestProLabApp(tk.Tk):
         self.status_var.set(tr("Conectando à M231 sem bloquear a interface..."))
 
         def worker() -> None:
-            attempt = self._attempt_hardware_connection()
+            attempt = self._attempt_hardware_connection(expected_serial=self._controller_serial)
             if self._connection_cancelled.is_set():
                 if attempt.backend is not None:
                     attempt.backend.disconnect()
@@ -2674,21 +2703,25 @@ class TestProLabApp(tk.Tk):
             self.hardware_var.set(tr("MÁQUINA OFFLINE — conexão não confirmada"))
             self.status_var.set(tr("Falha ao conectar: a tentativa não retornou um controlador."))
             return False
+        self._controller_serial = attempt.backend.device_serial_number
         self.machine.set_backend(attempt.backend)
         self._last_machine_telemetry = None
         resume_ok = self._resume_physical_checkpoint(attempt.backend)
         self._start_physical_telemetry(attempt.backend)
         self._publish_force_unit(self._selected_force_unit())
-        self.hardware_var.set(tr("Conex\u00e3o OK"))
+        label, detail = current_machine_connection_presentation(self.machine)
+        self.hardware_var.set(label)
         if resume_ok:
-            self.status_var.set(tr("Conex\u00e3o OK"))
+            self.status_var.set(detail)
         return True
 
     def _connect_hardware(self, automatic: bool = False) -> bool:
         if automatic and getattr(self.machine.backend, "is_physical", False):
             return True
         return self._apply_hardware_connection(
-            self._attempt_hardware_connection(),
+            self._attempt_hardware_connection(
+                expected_serial=self.__dict__.get("_controller_serial")
+            ),
             automatic=automatic,
         )
 
@@ -2702,7 +2735,7 @@ class TestProLabApp(tk.Tk):
         # Cada conexão precisa ter sua própria fila. A thread anterior pode
         # ainda estar saindo quando a reconexão começa; se ela publicar na
         # fila compartilhada, o erro antigo derruba a sessão recém-conectada
-        # e deixa a máquina virtual bloqueada após a reconexão.
+        # e deixa a controladora bloqueada após a reconexão.
         # A tela precisa do estado mais recente, nao de um historico de
         # leituras. Uma fila ilimitada pode nunca ficar vazia quando a placa
         # publica no mesmo ritmo do callback do Tk, prendendo a interface no
@@ -2895,6 +2928,14 @@ class TestProLabApp(tk.Tk):
             self.after(500, self._poll_machine)
             return
         previous_position = self._last_machine_position
+        if (
+            getattr(self.machine.backend, "is_physical", False)
+            and getattr(self, "_running", False)
+            and telemetry.state in (MachineState.STOPPED, MachineState.ALARM)
+            and telemetry.timestamp < self.__dict__.get("_current_run_started_at_epoch", 0.0)
+        ):
+            self.after(100, self._poll_machine)
+            return
         previous_state = self.__dict__.get("_last_machine_state")
         if telemetry.state == MachineState.RETURNING and previous_position is not None:
             position_change = telemetry.position_mm - previous_position
@@ -2959,12 +3000,16 @@ class TestProLabApp(tk.Tk):
         elif telemetry.state == MachineState.JOG_UP:
             current_action = "descompressao" if specimen_type == "compressao" else "tracao"
         self.force_var.set(format_force(telemetry.force_kn, force_unit, 2))
-        self.position_var.set(f"{shown_position:.2f} mm".replace(".", ","))
-        self.displacement_var.set(
-            f"{displacement_for_display(initial_position, telemetry.position_mm, current_action, specimen_type):.2f} mm".replace(".", ",")
-        )
+        self.position_var.set(format_distance_mm(shown_position))
+        self.displacement_var.set(format_distance_mm(displacement_for_display(
+            initial_position, telemetry.position_mm, current_action, specimen_type
+        )))
         state_labels = {
-            MachineState.IDLE: tr("Pronta em modo local"),
+            MachineState.IDLE: (
+                tr("Máquina pronta e parada.")
+                if telemetry.hardware_connected
+                else tr("Pronta em modo local")
+            ),
             MachineState.JOG_UP: tr("Máquina SUBINDO"),
             MachineState.JOG_DOWN: tr("Máquina DESCENDO"),
             MachineState.RETURNING: tr("Retornando posição"),
@@ -2980,7 +3025,7 @@ class TestProLabApp(tk.Tk):
                 MachineState.IDLE: (
                     tr("Máquina pronta e parada.")
                     if telemetry.hardware_connected
-                    else tr("Máquina virtual pronta em modo local.")
+                    else tr("Sistema pronto em modo local.")
                 ),
                 MachineState.JOG_UP: tr("Máquina SUBINDO."),
                 MachineState.JOG_DOWN: tr("Máquina DESCENDO."),
@@ -3018,7 +3063,7 @@ class TestProLabApp(tk.Tk):
             self.stage_var.set(tr("PARADA FÍSICA CONFIRMADA"))
             result_status = "interrompido"
         reason = telemetry.alarm or tr("A controladora confirmou a parada.")
-        self.status_var.set(tr("Ensaio físico interrompido: {alarm}").format(alarm=reason))
+        self.status_var.set(tr("Ensaio interrompido: {alarm}").format(alarm=reason))
         if self.samples:
             self._persist_result(result_status)
 
@@ -3050,6 +3095,8 @@ class TestProLabApp(tk.Tk):
             self._draw_chart()
 
     def _close_app(self) -> None:
+        if getattr(self, "_closing", False):
+            return
         try:
             self._closing = True
             if getattr(self, "_running", False):
@@ -3134,9 +3181,9 @@ class TestProLabApp(tk.Tk):
             self._draw_chart()
             run_id = self._persist_result("concluído")
             self.status_var.set(
-                tr("Simulação concluída: {count} aquisições disponíveis para exportação (intervalo de {interval} mm). Execução #{run_id} salva no histórico.").format(
+                tr("Ensaio concluído. {count} aquisições disponíveis para exportação (intervalo de {interval}). Execução #{run_id} salva no histórico.").format(
                     count=len(self.samples),
-                    interval=f"{self.program.acquisition_interval_mm:g}",
+                    interval=format_acquisition_interval(self._result_program or self.program),
                     run_id=run_id,
                 )
             )
@@ -3204,8 +3251,8 @@ class TestProLabApp(tk.Tk):
             sample.position_mm,
             self.program.specimen_type,
         )
-        self.position_var.set(f"{shown_position:.2f} mm".replace(".", ","))
-        self.displacement_var.set(f"{sample.displacement_mm:.2f} mm".replace(".", ","))
+        self.position_var.set(format_distance_mm(shown_position))
+        self.displacement_var.set(format_distance_mm(sample.displacement_mm))
         self.time_var.set(format_elapsed_display(sample.time_s))
         if physical_stop and physical is not None:
             self._stop_active_physical_run(physical)
@@ -3292,7 +3339,7 @@ class TestProLabApp(tk.Tk):
             self.machine.resume()
         self._update_execution_controls()
         self._update_current_run_row()
-        self.status_var.set(tr("Simulação pausada.") if self._paused else tr("Simulação retomada."))
+        self.status_var.set(tr("Ensaio pausado.") if self._paused else tr("Ensaio retomado."))
 
     def _stop(self) -> None:
         was_running = getattr(self, "_running", False)
@@ -3881,12 +3928,15 @@ class TestProLabApp(tk.Tk):
             or live_sample.time_s >= chart_samples[-1].time_s - 1e-9
         ):
             chart_samples = [*chart_samples, live_sample]
+        result_program = self._result_program or self.program
+        is_traction = result_program.specimen_type != "compressao"
+        title = tr("Aquisições do ensaio — carga × tempo") if is_traction else tr("Aquisições do ensaio — posição × tempo")
+        if canvas.master.cget("text") != title:
+            canvas.master.configure(text=title)
         if not chart_samples:
             canvas.create_line(plot_left, plot_top, plot_left, plot_bottom, fill="#777")
             canvas.create_line(plot_left, plot_bottom, plot_right, plot_bottom, fill="#777")
             canvas.create_line(plot_right, plot_top, plot_right, plot_bottom, fill="#777")
-            result_program = self._result_program or self.program
-            is_traction = result_program.specimen_type != "compressao"
             canvas.create_text(
                 8,
                 12,
@@ -3907,12 +3957,10 @@ class TestProLabApp(tk.Tk):
             canvas.create_text(
                 width / 2,
                 height / 2,
-                text=tr("Execute uma simulação para visualizar as aquisições"),
+                text=tr("Execute um ensaio para visualizar as aquisições"),
                 fill="#888",
             )
             return
-        result_program = self._result_program or self.program
-        is_traction = result_program.specimen_type != "compressao"
         measured_max_time = max(sample.time_s for sample in chart_samples)
         max_time = measured_max_time or 1.0
         force_unit = result_program.force_unit
@@ -4104,11 +4152,8 @@ class TestProLabApp(tk.Tk):
             width / 2,
             12,
             text=(
-                tr("{count} aquisições · ").format(count=len(chart_samples)) + (
-                    tr("intervalo {interval} s").format(interval=f"{result_program.acquisition_interval_s:g}")
-                    if is_traction
-                    else tr("intervalo {interval} mm").format(interval=f"{result_program.acquisition_interval_mm:g}")
-                )
+                tr("{count} aquisições · ").format(count=len(chart_samples))
+                + tr("intervalo {interval}").format(interval=format_acquisition_interval(result_program))
             ),
             anchor="n",
             fill="#555",
@@ -4123,11 +4168,11 @@ class TestProLabApp(tk.Tk):
 
     def _export_csv(self) -> None:
         if not self.samples:
-            messagebox.showinfo(tr("Exportar CSV"), tr("Execute uma simulação antes de exportar."))
+            messagebox.showinfo(tr("Exportar CSV"), tr("Execute um ensaio antes de exportar."))
             return
         if self._running:
             messagebox.showinfo(
-                tr("Exportar CSV"), tr("Aguarde o término ou pare a simulação antes de exportar.")
+                tr("Exportar CSV"), tr("Aguarde o término ou pare o ensaio antes de exportar.")
             )
             return
         try:
@@ -4138,7 +4183,7 @@ class TestProLabApp(tk.Tk):
         if self._result_program is None or current_program != self._result_program:
             messagebox.showwarning(
                 tr("Resultado desatualizado"),
-                tr("A programação foi alterada depois da simulação. Execute o ensaio novamente para gerar um CSV compatível com os valores atuais."),
+                tr("A programação foi alterada após o ensaio. Execute o ensaio novamente para gerar um CSV compatível com os valores atuais."),
             )
             return
         path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[(tr("Arquivo CSV"), "*.csv")])

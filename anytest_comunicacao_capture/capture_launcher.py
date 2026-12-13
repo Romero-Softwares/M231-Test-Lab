@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Iterable
 
 
@@ -114,59 +115,6 @@ def _real_dll_path(
     )
 
 
-def stage_application(
-    source_exe: str | Path,
-    session_root: str | Path,
-    output_root: str | Path,
-    proxy_root: str | Path,
-    *,
-    architecture: str = "x86",
-    real_dll: str | Path | None = None,
-) -> Session:
-    """Cria uma cópia da instalação e troca somente a DLL dentro da cópia."""
-    source = Path(source_exe).expanduser().resolve()
-    if not source.is_file() or source.suffix.casefold() != ".exe":
-        raise FileNotFoundError(f"Executável AnyTest não encontrado: {source}")
-    source_dir = source.parent
-    resolved_real_dll = _real_dll_path(source_dir, Path(proxy_root).resolve(), architecture, real_dll)
-
-    root = Path(session_root).expanduser().resolve()
-    output = Path(output_root).expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    output.mkdir(parents=True, exist_ok=True)
-    session_dir = root / timestamp()
-    if session_dir.exists():
-        raise FileExistsError(f"Sessão já existe: {session_dir}")
-
-    shutil.copytree(source_dir, session_dir)
-    staged_exe = session_dir / source.name
-    staged_dll = _find_case_insensitive(session_dir, PROXY_NAME)
-    real_dll = session_dir / REAL_DLL_NAME
-    if staged_dll is not None:
-        staged_dll.rename(real_dll)
-    else:
-        shutil.copy2(resolved_real_dll, real_dll)
-    shutil.copy2(_proxy_path(Path(proxy_root).resolve(), architecture), session_dir / PROXY_NAME)
-
-    staged_log = session_dir / "anytest-capture.jsonl"
-    output_log = output / f"{session_dir.name}.jsonl"
-    manifest = {
-        "source_exe": str(source),
-        "staged_exe": str(staged_exe),
-        "session_dir": str(session_dir),
-        "real_dll": str(real_dll),
-        "real_dll_source": str(resolved_real_dll),
-        "proxy_dll": str(session_dir / PROXY_NAME),
-        "staged_log": str(staged_log),
-        "output_log": str(output_log),
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    (session_dir / "capture-session.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    return Session(source, session_dir, staged_exe, staged_log, output_log, session_dir)
-
-
 def prepare_original_capture(
     source_exe: str | Path,
     session_root: str | Path,
@@ -223,14 +171,68 @@ def prepare_original_capture(
     return Session(source, session_dir, source, staged_log, output_log, runtime_dir)
 
 
-def run_session(session: Session, extra_args: Iterable[str] = ()) -> int:
-    environment = os.environ.copy()
-    environment["ANYTEST_CAPTURE_LOG"] = str(session.staged_log)
-    environment["ANYTEST_CAPTURE_SESSION"] = str(session.session_dir)
-    command = [str(session.staged_exe), *extra_args]
+def run_direct(source_exe: str | Path, extra_args: Iterable[str] = ()) -> int:
+    """Abre o TESTPro original sem copia, proxy ou DLL adicionada ao programa."""
+    source = Path(source_exe).expanduser().resolve()
+    if not source.is_file() or source.suffix.casefold() != ".exe":
+        raise FileNotFoundError(f"Executavel AnyTest nao encontrado: {source}")
+    command = [str(source), *extra_args]
     creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    process = subprocess.Popen(command, cwd=session.session_dir, env=environment, creationflags=creation_flags)
+    process = subprocess.Popen(command, cwd=source.parent, creationflags=creation_flags)
     return process.wait()
+
+
+def run_emulator(
+    source_exe: str | Path,
+    virtual_dll: str | Path,
+    *,
+    architecture: str = "x86",
+    extra_args: Iterable[str] = (),
+) -> int:
+    """Run the original TESTPro with a temporary virtual D2XX beside it."""
+    if os.name != "nt":
+        raise OSError("O modo emulador do TESTPro requer Windows.")
+
+    source = Path(source_exe).expanduser().resolve()
+    virtual = Path(virtual_dll).expanduser().resolve()
+    if not source.is_file() or source.suffix.casefold() != ".exe":
+        raise FileNotFoundError(f"Executavel AnyTest nao encontrado: {source}")
+    if not virtual.is_file():
+        raise FileNotFoundError(f"DLL D2XX virtual nao encontrada: {virtual}")
+    if _find_case_insensitive(source.parent, PROXY_NAME) is not None:
+        raise RuntimeError(
+            f"Remova a DLL D2XX da pasta do TESTPro para usar o runtime externo: {source.parent}"
+        )
+
+    # O Windows procura primeiro no diretório do executável. SetDllDirectoryW
+    # afeta apenas este launcher e não é herdado pelo TESTPro filho; colocar a
+    # DLL no PATH/runtime externo pode deixar a D2XX física vencer a busca.
+    # O TESTPro não tem uma D2XX local, então fornecemos a virtual ali somente
+    # durante a sessão e a removemos ao fechar o processo.
+    staged_dll = source.parent / PROXY_NAME
+    if _find_case_insensitive(source.parent, PROXY_NAME) is not None:
+        raise RuntimeError(
+            f"Já existe uma DLL D2XX na pasta do TESTPro: {source.parent}"
+        )
+    shutil.copy2(virtual, staged_dll)
+    environment = os.environ.copy()
+    command = [str(source), *extra_args]
+    creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    startup_info = subprocess.STARTUPINFO()
+    startup_info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup_info.wShowWindow = 1  # SW_SHOWNORMAL
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=source.parent,
+            env=environment,
+            creationflags=creation_flags,
+            startupinfo=startup_info,
+        )
+        print(f"TESTPro iniciado com D2XX virtual: {staged_dll}")
+        return process.wait()
+    finally:
+        staged_dll.unlink(missing_ok=True)
 
 
 def run_original_session(session: Session, extra_args: Iterable[str] = ()) -> int:
@@ -306,12 +308,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session-root", type=Path, default=Path("captures") / "sessions")
     parser.add_argument("--proxy-root", type=Path, default=None)
     parser.add_argument("--real-dll", type=Path, default=None, help="DLL D2XX real, caso não esteja no AnyTest")
+    parser.add_argument("--virtual-dll", type=Path, default=None, help="DLL D2XX virtual do emulador")
     parser.add_argument("--architecture", choices=("x86", "x64"), default="x86")
     parser.add_argument(
         "--mode",
-        choices=("original", "staged"),
-        default="original",
-        help="original inicia o AnyTest instalado; staged usa uma copia temporaria legada",
+        choices=("direct", "original", "emulator"),
+        default="direct",
+        help="direct abre sem runtime; original captura D2XX; emulator conecta ao emulador virtual",
     )
     parser.add_argument("--keep-session", action="store_true")
     parser.add_argument("--summarize", type=Path, metavar="JSONL")
@@ -327,10 +330,22 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not args.anytest:
             raise ValueError("Informe --anytest com o caminho do TESTPro.exe.")
+        if args.mode == "direct":
+            print("Iniciando o TESTPro original diretamente, sem copiar DLLs para a pasta do programa.")
+            return run_direct(args.anytest, args.anytest_args)
         root = application_root()
+        if args.mode == "emulator":
+            virtual_dll = args.virtual_dll or (
+                root / "driver" / ("virtual_d2xx64.dll" if args.architecture == "x64" else "virtual_d2xx.dll")
+            )
+            return run_emulator(
+                args.anytest,
+                virtual_dll,
+                architecture=args.architecture,
+                extra_args=args.anytest_args,
+            )
         proxy_root = args.proxy_root or root
-        prepare = prepare_original_capture if args.mode == "original" else stage_application
-        session = prepare(
+        session = prepare_original_capture(
             args.anytest,
             args.session_root,
             args.output_dir,
@@ -339,12 +354,8 @@ def main(argv: list[str] | None = None) -> int:
             real_dll=args.real_dll,
         )
         print(f"Sessão: {session.session_dir}")
-        if args.mode == "original":
-            print("AnyTest original iniciado com captura D2XX. Feche o AnyTest ao terminar o ensaio.")
-            code = run_original_session(session, args.anytest_args)
-        else:
-            print("AnyTest iniciado em copia temporaria com captura D2XX. Feche o AnyTest ao terminar o ensaio.")
-            code = run_session(session, args.anytest_args)
+        print("AnyTest original iniciado com captura D2XX. Feche o AnyTest ao terminar o ensaio.")
+        code = run_original_session(session, args.anytest_args)
         result = finalize_session(session, keep_session=args.keep_session)
         if result:
             print(f"Log salvo: {result}")

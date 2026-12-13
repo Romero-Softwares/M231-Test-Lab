@@ -30,9 +30,9 @@ function Build-Shim([string]$Architecture, [string]$Definition, [string]$Destina
     Copy-Item -LiteralPath $target -Destination $Destination -Force
 }
 
-# O shim e somente uma ferramenta de diagnostico. Ele nunca pode substituir a
-# D2XX oficial consumida pelo M231Pro. A emulação usa somente o protocolo
-# nativo da controladora e não deve receber a DLL virtual.
+# A DLL virtual fornece o dispositivo de teste quando o emulador esta ativo.
+# Mantenha a identidade igual ao FTDI USB exposto pelo driver UdeCx: o M231Pro
+# usa a descricao M223Pro para selecionar o layout correto da telemetria.
 Build-Shim "x64" $x64Def (Join-Path $projectRoot "driver\virtual_d2xx64.dll")
 Build-Shim "x86" $x86Def (Join-Path $projectRoot "driver\virtual_d2xx.dll")
-Write-Host "Shims D2XX de diagnostico gerados sem substituir as DLLs FTDI oficiais."
+Write-Host "DLLs D2XX virtuais x86/x64 atualizadas em driver\."

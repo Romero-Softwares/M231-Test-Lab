@@ -16,11 +16,9 @@ from m231pro.hardware.m231 import (
     encode_command,
     legacy_panel_data_frames,
     legacy_panel_init_frame,
-    legacy_session_reset_frame,
     motion_frames,
     render_legacy_panel_bitmap,
 )
-from usb_machine_emulator.protocol import VIRTUAL_POSITION_ZERO_STATUS
 
 
 def telemetry_frame(
@@ -41,7 +39,7 @@ def telemetry_frame(
         *status,
         0,
     )
-    return encode_command(0x7F, raw)
+    return encode_command(0x7F, raw[:24] + struct.pack("<I", sum(raw[:24]) & 0xFF))
 
 
 def compact_telemetry_frame(
@@ -69,7 +67,6 @@ class FakeTransport:
         self.is_open = False
         self.received = bytearray(initial)
         self.writes = []
-        self.virtual_session_resets = 0
 
     def open(self, index=0):
         self.is_open = True
@@ -80,10 +77,13 @@ class FakeTransport:
 
     def write(self, payload):
         self.writes.append(payload)
+        if payload == bytes.fromhex("41c29abfb78b0d"):
+            self.initial_telemetry = bytes(self.received)
+            self.received[:0] = bytes.fromhex("41a2dbd1f4820d")
+        elif payload == bytes.fromhex("46e4cceaf485d7f796fd80f4f5ccf184bbffd1fc810d"):
+            self.received.extend(bytes.fromhex("4697d9f8b9839af8d6b481ab89e7c583bc9af8d6830d"))
+            self.received.extend(self.initial_telemetry)
         return len(payload)
-
-    def reset_virtual_session(self):
-        self.virtual_session_resets += 1
 
     def read_available(self, maximum=65536):
         data = bytes(self.received[:maximum])
@@ -92,6 +92,81 @@ class FakeTransport:
 
 
 class TestM231Protocol(unittest.TestCase):
+    def test_m223_app_uses_testpro_encoder_and_preserves_physical_load_calibration(self):
+        from m231pro.hardware.ftdi import FtdiDevice, FtdiProbeResult
+        from m231pro.ui.app import TestProLabApp
+
+        device = FtdiDevice(0, "A501GR6Y", "M223Pro", 5, 0, 0, 0)
+        probe = FtdiProbeResult(True, (device,), "", Path("ftd2xx64.dll"))
+        transport = FakeTransport(telemetry_frame(load=1000, auxiliary=0))
+        with (
+            patch("m231pro.ui.app.probe_project_ftdi", return_value=probe),
+            patch("m231pro.hardware.m231.D2xxTransport", return_value=transport),
+        ):
+            attempt = TestProLabApp._attempt_hardware_connection()
+        backend = attempt.backend
+        self.assertIsNotNone(backend, attempt.error)
+        self.addCleanup(backend.disconnect)
+        self.assertGreater(backend.telemetry().force_kn, 0)
+        self.assertEqual(M231Calibration().counts_per_kn(1), backend.calibration.counts_per_kn(1))
+        # Telemetria e indicação G de anyTestPro2/m231_shim.log, linhas
+        # 247493/247607, 256636/256770 e 300388/300510.
+        captures = (
+            ("7f9b838080808080808080808080808085ce80808280808080808080808080f1808080810d", 1.2341, 4),
+            ("7ff29782808280808080808080808080a19da0808380808080808080808080e9808080800d", 50.018, 3),
+            ("7f84fe8f808080808080808080808080aca0c3808680808080808080808080a0808080800d", 300.0, 1),
+        )
+        for wire, displayed, places in captures:
+            with self.subTest(mm=displayed):
+                transport.received.extend(bytes.fromhex(wire))
+                self.assertAlmostEqual(-displayed, backend.telemetry().position_mm, places=places)
+        backend.set_display_unit("N")
+        backend.zero_position()
+        backend.zero_force()
+        self.assertEqual(b"AFHGHGGGGG", bytes(frame[0] for frame in transport.writes))
+        self.assertEqual(22, len(transport.writes[1]))
+
+    def test_testpro_identification_and_profile_gate_fragmented_telemetry(self):
+        decoder = M231FrameDecoder(m223_layout=True, testpro_session=True)
+        identify = bytes.fromhex("41a2dbd1f4820d")
+        profile = bytes.fromhex("4697d9f8b9839af8d6b481ab89e7c583bc9af8d6830d")
+        stale = telemetry_frame(auxiliary=900)
+        valid = telemetry_frame(auxiliary=-100)
+        self.assertEqual([], decoder.feed(stale + identify[:3]))
+        self.assertEqual([], decoder.feed(identify[3:] + profile + stale))
+        self.assertFalse(decoder.awaiting_identification)
+        decoder.profile_requested = True
+        wrong_mode = profile[:1] + b"\x96" + profile[2:]
+        self.assertEqual([], decoder.feed(wrong_mode + stale + profile[:11]))
+        self.assertTrue(decoder.awaiting_profile)
+        # As palavras de configuração adicionais são específicas da placa.
+        self.assertEqual([], decoder.feed(profile[11:-2] + b"\x80\r" + valid[:4]))
+        sample, = decoder.feed(valid[4:])
+        self.assertEqual(-100, sample.encoder_counts)
+        damaged = bytearray(valid)
+        damaged[1] ^= 1
+        self.assertEqual([], decoder.feed(damaged))
+
+    def test_testpro_profile_timeout_closes_without_panel_or_motion(self):
+        class MissingProfile(FakeTransport):
+            def write(self, payload):
+                if payload.startswith(b"F"):
+                    self.writes.append(payload)
+                    self.received.extend(telemetry_frame())
+                    return len(payload)
+                return super().write(payload)
+
+        transport = MissingProfile(telemetry_frame())
+        backend = NativeM231Backend(
+            "ftd2xx64.dll", calibration=M231Calibration.for_testpro(),
+            transport_factory=lambda *_: transport, connect_timeout_s=0.15,
+        )
+        with self.assertRaisesRegex(TimeoutError, "0x2302"):
+            backend.connect()
+        self.assertFalse(transport.is_open)
+        self.assertEqual({ord("A"), ord("F")}, {p[0] for p in transport.writes})
+        self.assertFalse(backend.telemetry().hardware_connected)
+
     def test_virtual_checkpoint_rejects_zeroed_resume_values(self):
         backend = LocalMachineBackend()
         saved = Sample(12.0, 0.032, 18.5, 18.5, 1, 1, "tracao", True)
@@ -144,8 +219,15 @@ class TestM231Protocol(unittest.TestCase):
         self.assertEqual(42, len(frames[0]))
         self.assertTrue(any(bitmap))
 
-    def test_legacy_connection_starts_with_r_before_panel_activation(self):
-        self.assertEqual(b"R\x80\x80\x80\x80\x80\r", legacy_session_reset_frame())
+    def test_legacy_controller_receives_no_private_reset_or_unit_commands(self):
+        transport = FakeTransport(telemetry_frame())
+        backend = NativeM231Backend(
+            "ftd2xx64.dll", transport_factory=lambda _path, _settings: transport
+        )
+        backend.connect()
+        backend.set_display_unit("N")
+        self.assertEqual([], transport.writes)
+        backend.disconnect()
 
     def test_physical_panel_uses_the_legacy_h_payload(self):
         transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
@@ -205,7 +287,7 @@ class TestM231Protocol(unittest.TestCase):
             [payload[0] for payload in panel_writes[1:]],
         )
 
-    def test_virtual_backend_zero_commands_are_sent_only_to_virtual_dll(self):
+    def test_legacy_zero_is_local_regardless_of_dll_name(self):
         transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
         backend = NativeM231Backend(
             "virtual_d2xx64.dll",
@@ -217,19 +299,146 @@ class TestM231Protocol(unittest.TestCase):
         backend.zero_position()
         backend.zero_force()
 
-        self.assertEqual([ord("P"), ord("F")], [payload[0] for payload in transport.writes[-2:]])
+        self.assertEqual([], transport.writes)
+        backend.disconnect()
 
-    def test_virtual_backend_starts_a_new_emulator_session_on_connect(self):
-        transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
+    def test_testpro_profile_and_timing_do_not_depend_on_dll_name(self):
+        from m231pro.hardware.ftdi import D2xxConnectionSettings, FtdiDevice, FtdiProbeResult
+        from m231pro.ui.app import TestProLabApp
+
+        device = FtdiDevice(0, "A501GR6Y", "M223Pro", 5, 0, 0, 0)
+        sessions = []
+        for dll in ("ftd2xx64.dll", "virtual_d2xx64.dll"):
+            probe = FtdiProbeResult(True, (device,), "", Path(dll))
+            transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
+            with (
+                patch("m231pro.ui.app.probe_project_ftdi", return_value=probe),
+                patch("m231pro.hardware.m231.D2xxTransport", return_value=transport) as factory,
+            ):
+                attempt = TestProLabApp._attempt_hardware_connection()
+            backend = attempt.backend
+            self.assertIsNotNone(backend, attempt.error)
+            self.addCleanup(backend.disconnect)
+            self.assertEqual(D2xxConnectionSettings(), factory.call_args.args[1])
+            self.assertEqual(M231Calibration.for_testpro(), backend.calibration)
+            backend.set_display_unit("N")
+            backend.zero_force()
+            backend.zero_position()
+            sessions.append((backend.mode_name, transport.writes))
+        self.assertEqual(sessions[0], sessions[1])
+        self.assertEqual(
+            [("A", 7), ("F", 22), ("H", 42), ("G", 42), ("H", 42),
+             ("G", 42), ("G", 42), ("G", 42), ("G", 42)],
+            [(chr(p[0]), len(p)) for p in transport.writes],
+        )
+        self.assertEqual(encode_command(ord("H"), b"  kN   \x08  mm    mm/min          "), transport.writes[2])
+
+    def test_testpro_zero_immediately_after_stop_sends_stationary_reading_first(self):
+        transport = FakeTransport(telemetry_frame(load=0, auxiliary=0))
         backend = NativeM231Backend(
-            "virtual_d2xx64.dll",
-            transport_factory=lambda _path, _settings: transport,
-            connect_timeout_s=0.1,
+            "ftd2xx64.dll", calibration=M231Calibration.for_testpro(), transport_factory=lambda *_: transport,
+        )
+        backend.connect()
+        self.addCleanup(backend.disconnect)
+        backend.jog(-1, 60)
+        transport.received.extend(telemetry_frame(load=round(backend.calibration.counts_per_kn(1)), auxiliary=52741))
+        backend.stop()
+        backend.zero_force()
+        backend.zero_position()
+        readings = [
+            b"".join(decode_7bit_block(frame[i:i+5]) for i in range(1, 21, 5))
+            for frame in transport.writes[-4:]
+        ]
+        self.assertEqual(
+            [b"1,000   1,2341  ", b"0,000   1,2341  ",
+             b"0,000   1,2341  ", b"0,000   0,0000  "], readings,
         )
 
-        backend.connect()
+    def test_testpro_decoder_checks_checksum_after_profile(self):
+        from usb_machine_emulator.protocol import MachineModel, for_m223_usb
 
-        self.assertEqual(1, transport.virtual_session_resets)
+        decoder = M231FrameDecoder(m223_layout=True, testpro_session=True)
+        model = MachineModel()
+        model.set_speed(-120)
+        model.step(1)
+        wire = for_m223_usb(model.frame())
+        reply = bytes.fromhex("41a2dbd1f4820d")
+        self.assertEqual([], decoder.feed(wire + reply[:3]))
+        self.assertEqual([], decoder.feed(reply[3:] + wire))
+        decoder.profile_requested = True
+        profile = bytes.fromhex("4697d9f8b9839af8d6b481ab89e7c583bc9af8d6830d")
+        sample, = decoder.feed(profile + wire)
+        self.assertEqual(200, sample.encoder_counts)
+        self.assertEqual(3250, sample.load_counts)
+        self.assertFalse(decoder.invalid_frames)
+        damaged = bytearray(wire)
+        damaged[1] ^= 1
+        self.assertEqual([sample], decoder.feed(damaged + wire))
+        self.assertEqual("invalid_telemetry", decoder.invalid_frames[0][0])
+
+    def test_idle_controller_requires_fresh_telemetry(self):
+        transport = FakeTransport(telemetry_frame())
+        backend = NativeM231Backend(
+            "ftd2xx64.dll", calibration=M231Calibration.for_testpro(),
+            transport_factory=lambda _path, _settings: transport,
+        )
+        backend.connect()
+        with patch("m231pro.hardware.m231.time.monotonic", return_value=backend._last_frame_monotonic + 4):
+            with self.assertRaisesRegex(TimeoutError, "controladora"):
+                backend.telemetry()
+        backend.disconnect()
+
+    def test_manual_motion_after_traction_still_obeys_force_limit(self):
+        from usb_machine_emulator.protocol import for_m223_usb, telemetry_frame as frame
+
+        def reading(counts):
+            return for_m223_usb(frame(load_counts=counts, encoder_counts=-10))
+
+        transport = FakeTransport(reading(0))
+        backend = NativeM231Backend(
+            "ftd2xx64.dll", calibration=M231Calibration.for_testpro(),
+            transport_factory=lambda _path, _settings: transport,
+        )
+        backend.connect()
+        backend.configure_safety(2.0)
+        backend.configure_target_force(1.0)
+        backend.begin_test(60)
+        transport.received.extend(reading(67913))
+        self.assertEqual(0, backend.telemetry().speed_mm_min)
+        backend.complete()
+        backend.jog(1, 30)
+        self.assertEqual(MachineState.JOG_UP, backend.telemetry().state)
+        transport.received.extend(reading(140000))
+        self.assertEqual(MachineState.ALARM, backend.telemetry().state)
+        self.assertEqual(list(motion_frames(0)), transport.writes[-2:])
+        backend.disconnect()
+
+    def test_testpro_profile_uses_installed_calibration_and_stops_at_lower_limit(self):
+        from usb_machine_emulator.protocol import MachineModel, for_m223_usb
+
+        model = MachineModel()
+        for dll in ("ftd2xx.dll", "ftd2xx64.dll"):
+            with self.subTest(dll=dll):
+                model.reset_session()
+                model.testpro_compress = True
+                transport = FakeTransport(for_m223_usb(model.frame()))
+                backend = NativeM231Backend(
+                    dll, calibration=M231Calibration.for_testpro(),
+                    transport_factory=lambda _path, _settings: transport,
+                )
+                backend.connect()
+                backend.configure_limits(-1.99, 1.99)
+                backend.jog(-1, 120)
+                model.set_speed(-120)
+                model.step(1)
+                transport.received.extend(for_m223_usb(model.frame()))
+                reading = backend.telemetry()
+                self.assertAlmostEqual(model.position_mm, reading.position_mm, delta=0.000012)
+                expected = model.load_counts / M231Calibration().counts_per_kn(1)
+                self.assertAlmostEqual(expected, reading.force_kn)
+                self.assertEqual(MachineState.STOPPED, reading.state)
+                self.assertEqual(list(motion_frames(0)), transport.writes[-2:])
+                backend.disconnect()
 
     def test_decodes_fragmented_telemetry(self):
         frame = telemetry_frame(10, 20, 30, 40, 50)
@@ -288,7 +497,7 @@ class TestM231Protocol(unittest.TestCase):
             backend.disconnect()
 
             trace = log_path.read_text(encoding="utf-8")
-            self.assertIn("TX operation=session_reset", trace)
+            self.assertNotIn("TX operation=session_reset", trace)
             self.assertIn("RX length=", trace)
             self.assertIn("hex=7f", trace)
             self.assertIn("TX operation=motion_primary", trace)
@@ -317,6 +526,9 @@ class TestM231Protocol(unittest.TestCase):
                 events.append("close")
 
         class FakeApp:
+            def after(self, _delay_ms, _callback):
+                pass
+
             def mainloop(self):
                 events.append("mainloop")
 
@@ -326,6 +538,41 @@ class TestM231Protocol(unittest.TestCase):
 
         start.assert_called_once_with()
         self.assertEqual(["mainloop", "close"], events)
+
+    def test_parent_process_probe_treats_missing_launcher_as_dead(self):
+        import main as entrypoint
+
+        with patch.object(entrypoint.os, "name", "nt"):
+            with patch.object(
+                entrypoint,
+                "_windows_parent_process_alive",
+                return_value=False,
+            ):
+                self.assertFalse(entrypoint._parent_process_alive(412))
+
+    def test_parent_process_probe_treats_access_denied_launcher_as_alive(self):
+        import main as entrypoint
+
+        with patch.object(entrypoint.os, "name", "nt"):
+            with patch.object(
+                entrypoint,
+                "_windows_parent_process_alive",
+                return_value=True,
+            ):
+                self.assertTrue(entrypoint._parent_process_alive(412))
+
+    def test_parent_process_probe_does_not_fallback_when_windows_probe_succeeds(self):
+        import main as entrypoint
+
+        with patch.object(entrypoint.os, "name", "nt"):
+            with patch.object(
+                entrypoint,
+                "_windows_parent_process_alive",
+                return_value=True,
+            ):
+                with patch.object(entrypoint.os, "kill") as kill:
+                    self.assertTrue(entrypoint._parent_process_alive(412))
+                    kill.assert_not_called()
 
     def test_native_backend_connects_reads_and_controls_without_executable(self):
         transport = FakeTransport(telemetry_frame(load=1000, encoder=5000))
@@ -342,9 +589,9 @@ class TestM231Protocol(unittest.TestCase):
 
         self.assertEqual(2, transport.index)
         self.assertEqual(MachineState.JOG_UP, backend.telemetry().state)
-        self.assertEqual(3, len(transport.writes))
+        self.assertEqual(2, len(transport.writes))
         self.assertEqual(
-            (ord("R"), ord("0"), ord("X")),
+            (ord("0"), ord("X")),
             tuple(item[0] for item in transport.writes),
         )
 
@@ -481,7 +728,7 @@ class TestM231Protocol(unittest.TestCase):
         backend.begin_test(30.0)
         backend.apply_sample(Sample(0.0, 0.0, 0.0, 0.0, 1, 1, "tracao", True))
 
-        self.assertEqual(3, len(transport.writes))
+        self.assertEqual(2, len(transport.writes))
         payload = decode_7bit_block(transport.writes[-2][1:6])
         self.assertAlmostEqual(30.0, struct.unpack("<f", payload)[0])
 
@@ -515,7 +762,7 @@ class TestM231Protocol(unittest.TestCase):
 
         # O segundo ponto foi adquirido 60 s depois, mas isso nao pode
         # substituir a velocidade configurada no programa.
-        self.assertEqual(3, len(transport.writes))
+        self.assertEqual(2, len(transport.writes))
         payload = decode_7bit_block(transport.writes[-2][1:6])
         self.assertAlmostEqual(1.3, struct.unpack("<f", payload)[0], places=5)
 
@@ -582,7 +829,7 @@ class TestM231Protocol(unittest.TestCase):
         self.assertEqual(MachineState.STOPPED, telemetry.state)
         self.assertEqual(0.0, backend._commanded_speed)
 
-    def test_virtual_panel_zero_rebases_host_position_reference(self):
+    def test_private_status_does_not_change_position_reference(self):
         transport = FakeTransport(telemetry_frame(encoder=-820))
         backend = NativeM231Backend(
             "virtual_d2xx64.dll",
@@ -595,11 +842,11 @@ class TestM231Protocol(unittest.TestCase):
 
         transport.received.extend(
             telemetry_frame(
-                encoder=-820,
-                status=(VIRTUAL_POSITION_ZERO_STATUS, 0, 0, 0),
+                encoder=-770,
+                status=(0xFF, 0, 0, 0),
             )
         )
-        self.assertEqual(0.0, backend.telemetry().position_mm)
+        self.assertEqual(0.5, backend.telemetry().position_mm)
 
         transport.received.extend(telemetry_frame(encoder=-720))
         self.assertAlmostEqual(1.0, backend.telemetry().position_mm)

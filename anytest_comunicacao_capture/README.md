@@ -4,17 +4,38 @@ Este capturador observa o AnyTest original instalado no PC e registra as
 chamadas D2XX feitas por ele. Ele nao inicia o software novo M231Pro, nao abre
 uma segunda conexao com a maquina e nao altera a instalacao do AnyTest.
 
+## TESTPro com emulador M231
+
+Para conectar o TESTPro original ao emulador deste projeto, inicie primeiro
+`usb_machine_emulator/run_emulator.ps1` e depois use `executar_capturador.bat`.
+O Windows procura a D2XX ao lado do executavel antes de consultar o PATH; por
+isso, o launcher copia a DLL virtual para a pasta do TESTPro enquanto ele roda
+e a remove ao fechar. Feche qualquer instancia ja aberta antes de iniciar o
+launcher. Uma D2XX preexistente bloqueia o modo emulador para evitar substitui-la.
+
+O modo exige que a DLL D2XX nao esteja na pasta do TESTPro, pois o Windows daria
+preferencia a ela antes do runtime externo. O launcher encerra com erro claro se
+encontrar uma DLL local.
+
 ## Uso no PC da maquina
 
 1. Feche o AnyTest se ele ja estiver aberto.
 2. Extraia a pasta inteira do pacote.
 3. Edite `executar_capturador.bat` com o caminho real do `TESTPro.exe`.
-4. Execute `executar_capturador.bat`.
-5. Use o AnyTest normalmente, faca os mesmos comandos que deseja investigar e
-   feche o AnyTest para finalizar o arquivo.
+4. Execute `executar_capturador.bat` para abrir o TESTPro original diretamente.
 
-Por padrao, o launcher inicia o `TESTPro.exe` original, com o diretorio de
-trabalho original. Ele cria apenas uma sessao em `captures\sessions` contendo:
+O modo `direct` nao cria uma copia nem injeta DLL. O modo `emulator` fornece a
+DLL virtual ao TESTPro durante a execucao e a remove ao fechar. Para uso normal
+com FTDI, inicie o modo `direct` no proprio diretorio do executavel.
+
+## Captura de diagnostico opcional
+
+Para registrar chamadas D2XX durante uma investigacao, use `--mode original`.
+Esse modo cria um runtime separado em `captures\sessions`; ele instrumenta a
+comunicacao e nao altera a pasta do TESTPro. A captura nao e necessaria para a
+conexao direta e pode ser omitida no uso normal.
+
+O modo de captura cria uma sessao em `captures\sessions` contendo:
 
 - a proxy `FTD2XX.DLL`;
 - a DLL FTDI real renomeada para `FTD2XX_real.dll`;
@@ -47,13 +68,6 @@ Para analisar um arquivo:
 ```powershell
 CapturadorAnyTest.exe --summarize captures\20261210-090000.jsonl
 ```
-
-## Modo legado
-
-`--mode staged` ainda esta disponivel para diagnostico, mas executa uma copia
-temporaria da pasta do AnyTest. Esse modo nao deve ser usado para descobrir o
-protocolo da instalacao original quando ela depende de caminho, licenca ou
-configuracao local.
 
 ## Limites
 

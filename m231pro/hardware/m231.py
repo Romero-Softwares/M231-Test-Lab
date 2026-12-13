@@ -14,16 +14,16 @@ import uuid
 from m231pro.core.simulation import Sample
 from m231pro.hardware.backend import MachineState, MachineTelemetry
 from m231pro.hardware.ftdi import D2xxConnectionSettings, D2xxTransport
-from usb_machine_emulator.protocol import (
-    VIRTUAL_FORCE_ZERO_STATUS,
-    VIRTUAL_POSITION_ZERO_STATUS,
-)
 
 
 FRAME_END = 0x0D
 TELEMETRY_COMMAND = 0x7F
-LEGACY_SESSION_RESET_COMMAND = ord("R")
-DISPLAY_UNIT_COMMAND = ord("U")
+# TESTPro, captura de 12/12/2026. F longo consulta o perfil da controladora.
+IDENTIFY = bytes.fromhex("41 c2 9a bf b7 8b 0d")
+IDENTIFIED = bytes.fromhex("41 a2 db d1 f4 82 0d")
+TESTPRO_PROFILE_QUERY = bytes.fromhex("46e4cceaf485d7f796fd80f4f5ccf184bbffd1fc810d")
+# Apenas a primeira palavra identifica 0x2302. Os demais campos são da placa.
+TESTPRO_PROFILE_PREFIX = bytes.fromhex("4697d9f8b983")
 DISPLAY_UNITS = ("N", "kN", "lbf", "kgf")
 LEGACY_PANEL_INIT_COMMAND = ord("H")
 LEGACY_PANEL_DATA_COMMANDS = (ord("I"), ord("J"))
@@ -80,12 +80,9 @@ class M231Calibration:
     encoder_mm_per_count: float = 0.01
     position_direction: int = 1
     auto_zero_on_connect: bool = True
-    # O painel físico legado é um periférico separado da telemetria FTDI.
-    # Ele só deve ser ativado pela UI quando a conexão for física; o emulador
-    # virtual não implementa esse periférico.
+    # H/G no perfil TESTPro, H/I/J no painel gráfico anterior.
     legacy_panel_enabled: bool = False
-    # O painel da controladora instalada e o medidor digital 3; esse byte e
-    # transmitido no quadro H para selecionar o display correto.
+    # O quadro H seleciona o medidor 3 no painel gráfico e 8 no de texto.
     legacy_panel_meter_id: int = 3
     legacy_panel_update_interval_s: float = 0.15
     # O TESTPro antigo aguardava 50 ms antes do primeiro bloco I, 200 ms
@@ -99,6 +96,26 @@ class M231Calibration:
     # movimento legitimo; a perda do quadro de telemetria continua sendo uma
     # parada de segurança em telemetry().
     motion_feedback_timeout_s: float | None = None
+    # TESTPro/bo.d usa o 4º inteiro para posição e o 5º para grande deformação.
+    m223_layout: bool = False
+    testpro_session: bool = False
+
+    @classmethod
+    def for_testpro(cls) -> M231Calibration:
+        """Perfil 0x2302. A descida positiva no TESTPro é negativa no eixo da máquina."""
+        return cls(
+            testpro_session=True,
+            m223_layout=True,
+            encoder_mm_per_count=0.0000234,
+            position_direction=-1,
+            auto_zero_on_connect=False,
+            legacy_panel_enabled=True,
+            legacy_panel_meter_id=8,
+        )
+
+    def counts_per_kn(self, value: float) -> float:
+        adjustment = self.load_adjustment_positive if value >= 0 else self.load_adjustment_negative
+        return ADC_FULL_SCALE / (self.adc_headroom * self.load_capacity_kn * adjustment)
 
     def validate(self) -> None:
         if self.load_capacity_kn <= 0:
@@ -179,15 +196,6 @@ def motion_frames(speed_mm_min: float) -> tuple[bytes, bytes]:
     return encode_command(ord("0"), payload), encode_command(ord("X"), payload)
 
 
-def display_unit_frame(unit: str) -> bytes:
-    """Monta o quadro de sincronização da unidade exibida pelo painel virtual."""
-    try:
-        index = DISPLAY_UNITS.index(unit)
-    except ValueError as error:
-        raise ValueError(f"Unidade de carga inválida: {unit}") from error
-    return encode_command(DISPLAY_UNIT_COMMAND, struct.pack("<I", index))
-
-
 _PANEL_FONT = {
     " ": (0, 0, 0, 0, 0, 0, 0),
     ".": (0, 0, 0, 0, 0, 0, 0b0010000),
@@ -223,11 +231,6 @@ _PANEL_FONT = {
 }
 
 
-def legacy_session_reset_frame() -> bytes:
-    """Quadro R enviado pelo TESTPro ao iniciar uma sessao da controladora."""
-    return encode_command(LEGACY_SESSION_RESET_COMMAND, b"\x00\x00\x00\x00")
-
-
 def legacy_panel_init_frame(meter_id: int = 3) -> bytes:
     """Quadro H usado pelo painel legado para selecionar o medidor físico."""
     if not 0 <= meter_id <= 0xFF:
@@ -237,6 +240,32 @@ def legacy_panel_init_frame(meter_id: int = 3) -> bytes:
     return encode_command(LEGACY_PANEL_INIT_COMMAND, bytes(payload))
 
 
+def _panel_force(force_kn: float, unit: str) -> float:
+    factors = {"kN": 1.0, "N": 1000.0, "lbf": 224.808943, "kgf": 101.971621}
+    if unit not in factors:
+        raise ValueError(f"Unidade de carga inválida: {unit}")
+    return force_kn * factors[unit]
+
+
+def testpro_panel_frame(force_kn: float, position_mm: float, speed: float, unit: str) -> bytes:
+    """G contém três campos ASCII de oito bytes e oito bytes reservados."""
+    def field(value: float, decimals: int, *, trim: bool = False) -> str:
+        digits = len(str(int(abs(value))))
+        for places in range(max(0, decimals + 1 - digits), -1, -1):
+            text = f"{value or 0.0:.{places}f}"
+            if trim and "." in text:
+                text = text.rstrip("0").rstrip(".")
+            if len(text) <= 8:
+                return text.replace(".", ",").ljust(8)
+        return "********"
+
+    # O visor TESTPro mostra a descida positiva, como o contador bruto.
+    text = field(_panel_force(force_kn, unit), 3) + field(-position_mm, 4)
+    speed_text = field(abs(speed), 4, trim=True).rstrip()
+    text += (" " + speed_text).ljust(8) if len(speed_text) < 8 else speed_text
+    return encode_command(ord("G"), text.encode("ascii") + bytes(8))
+
+
 def render_legacy_panel_bitmap(
     force_kn: float,
     extension_mm: float,
@@ -244,16 +273,7 @@ def render_legacy_panel_bitmap(
     unit: str = "kN",
 ) -> bytes:
     """Renderiza os três valores em 128x64, formato de páginas do painel."""
-    if unit not in DISPLAY_UNITS:
-        raise ValueError(f"Unidade de carga inválida: {unit}")
-    if unit == "N":
-        shown_force, force_suffix = force_kn * 1000.0, "N"
-    elif unit == "lbf":
-        shown_force, force_suffix = force_kn * 224.808943, "LBF"
-    elif unit == "kgf":
-        shown_force, force_suffix = force_kn * 101.971621, "KGF"
-    else:
-        shown_force, force_suffix = force_kn, "KN"
+    shown_force, force_suffix = _panel_force(force_kn, unit), unit.upper()
     rows = (
         f"FORCE {shown_force:8.2f} {force_suffix}",
         f"EXTEN {extension_mm:8.2f} MM",
@@ -302,17 +322,9 @@ def legacy_panel_data_frames(bitmap: bytes) -> tuple[bytes, ...]:
     return tuple(frames)
 
 
-def virtual_zero_frame(kind: str) -> bytes:
-    """Monta zeragem somente para a DLL virtual do emulador."""
-    commands = {"position": ord("P"), "force": ord("F")}
-    try:
-        command = commands[kind]
-    except KeyError as error:
-        raise ValueError("Tipo de zeragem virtual invalido.") from error
-    return encode_command(command, b"\x00\x00\x00\x00")
-
-
-def decode_telemetry_frame(frame: bytes) -> M231RawTelemetry:
+def decode_telemetry_frame(
+    frame: bytes, *, m223_layout: bool = False, verify_checksum: bool = False
+) -> M231RawTelemetry:
     """Decodifica o quadro 0x7F de sete blocos recebido continuamente."""
     if frame.endswith(bytes((FRAME_END,))):
         frame = frame[:-1]
@@ -323,11 +335,17 @@ def decode_telemetry_frame(frame: bytes) -> M231RawTelemetry:
     if len(frame) not in (31, 36) or frame[0] != TELEMETRY_COMMAND:
         raise ValueError("Quadro de telemetria M231 invalido.")
     encoded = frame[1:]
+    if any(byte < 0x80 for byte in encoded) or any(byte > 0x8F for byte in encoded[4::5]):
+        raise ValueError("Codificação de telemetria M231 inválida.")
     raw = b"".join(
         decode_7bit_block(encoded[offset : offset + 5])
         for offset in range(0, len(encoded), 5)
     )
+    if verify_checksum and (len(raw) != 28 or raw[24] != sum(raw[:24]) & 0xFF):
+        raise ValueError("Checksum inválido na telemetria M231.")
     values = struct.unpack_from("<iiiii", raw)
+    if m223_layout:
+        values = (*values[:3], values[4], values[3])
     return M231RawTelemetry(
         *values,
         status_1=raw[20],
@@ -340,7 +358,14 @@ def decode_telemetry_frame(frame: bytes) -> M231RawTelemetry:
 class M231FrameDecoder:
     """Separa quadros mesmo quando a D2XX entrega dados fragmentados."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, m223_layout: bool = False, testpro_session: bool = False,
+    ) -> None:
+        self.m223_layout = m223_layout
+        self.verify_checksum = testpro_session
+        self.awaiting_identification = testpro_session
+        self.awaiting_profile = testpro_session
+        self.profile_requested = False
         self._buffer = bytearray()
         self.invalid_frames: list[tuple[str, bytes]] = []
 
@@ -352,6 +377,20 @@ class M231FrameDecoder:
             end = self._buffer.index(FRAME_END)
             frame = bytes(self._buffer[:end])
             del self._buffer[: end + 1]
+            if self.awaiting_identification:
+                if frame == IDENTIFIED[:-1]:
+                    self.awaiting_identification = False
+                continue
+            if self.awaiting_profile:
+                # A pode vir junto com telemetria do perfil anterior.
+                if (
+                    self.profile_requested and len(frame) == 21
+                    and frame.startswith(TESTPRO_PROFILE_PREFIX)
+                    and all(byte >= 0x80 for byte in frame[1:])
+                    and all(byte <= 0x8F for byte in frame[5::5])
+                ):
+                    self.awaiting_profile = False
+                continue
             if not frame:
                 self.invalid_frames.append(("empty", frame))
                 continue
@@ -359,7 +398,9 @@ class M231FrameDecoder:
                 self.invalid_frames.append(("unexpected_command", frame))
                 continue
             try:
-                telemetry.append(decode_telemetry_frame(frame))
+                telemetry.append(decode_telemetry_frame(
+                    frame, m223_layout=self.m223_layout, verify_checksum=self.verify_checksum
+                ))
             except ValueError:
                 self.invalid_frames.append(("invalid_telemetry", frame))
                 continue
@@ -456,12 +497,10 @@ class NativeM231Backend:
         self.position_min_mm = -100.0
         self.position_max_mm = 100.0
         self.force_limit_kn = math.inf
-        self._decoder = M231FrameDecoder()
+        self._decoder = M231FrameDecoder(m223_layout=self.calibration.m223_layout)
         self._lock = threading.RLock()
         self._raw: M231RawTelemetry | None = None
-        # As referencias pertencem somente a esta sessao. O primeiro quadro
-        # de cada conexao define os zeros, impedindo que contadores absolutos
-        # remanescentes do emulador/controladora reaparecam acumulados.
+        # A posição é relativa à conexão. A tara de carga depende da calibração.
         self._load_zero_counts: int | None = None
         self._position_zero_counts: int | None = None
         self._return_target_mm: float | None = None
@@ -502,7 +541,11 @@ class NativeM231Backend:
         return "Controlador M231 FTDI nativo (USB)"
 
     def connect(self) -> None:
-        self._decoder = M231FrameDecoder()
+        self.calibration.validate()
+        self._decoder = M231FrameDecoder(
+            m223_layout=self.calibration.m223_layout,
+            testpro_session=self.calibration.testpro_session,
+        )
         self._received_byte_count = 0
         self._received_preview.clear()
         self._protocol_trace.open()
@@ -515,6 +558,11 @@ class NativeM231Backend:
             self._return_target_mm = None
             self._return_direction = 0
             self._commanded_speed = 0.0
+            self._paused_speed = 0.0
+            self._traction_target_force_kn = None
+            self._traction_target_reached = False
+            self._last_plan_sample = None
+            self._last_frame_monotonic = 0.0
             self._last_motion_position = None
             self._last_motion_progress_monotonic = 0.0
             self._initial_limit_state = None
@@ -541,34 +589,47 @@ class NativeM231Backend:
                 self._trace("ERROR", operation="open", detail=repr(error))
                 self._protocol_trace.close()
                 raise
-            if self.dll_path.name.lower().startswith("virtual_d2xx"):
-                reset_virtual_session = getattr(
-                    self.transport, "reset_virtual_session", None
-                )
-                if reset_virtual_session is not None:
-                    reset_virtual_session()
-            else:
-                # O TESTPro envia R pela mesma FTDI antes de ativar o painel.
-                self._transport_write(legacy_session_reset_frame(), "session_reset")
-            if self.calibration.legacy_panel_enabled:
-                self._activate_legacy_panel()
+            try:
+                self._start_session()
+            except Exception as error:
+                self._trace("ERROR", operation="connect", detail=str(error))
+                self.transport.close()
+                self._protocol_trace.close()
+                raise
+
+    def _start_session(self) -> None:
+        if not self.calibration.testpro_session and self.calibration.legacy_panel_enabled:
+            self._activate_legacy_panel()
         deadline = time.monotonic() + self.connect_timeout_s
+        retry_at = 0.0
         while time.monotonic() < deadline:
+            if self._decoder.awaiting_profile:
+                now = time.monotonic()
+                if self._decoder.awaiting_identification:
+                    if now >= retry_at:
+                        self._transport_write(IDENTIFY, "identify")
+                        retry_at = now + 0.11
+                elif not self._decoder.profile_requested or now >= retry_at:
+                    self._transport_write(TESTPRO_PROFILE_QUERY, "profile")
+                    self._decoder.profile_requested = True
+                    retry_at = now + 0.11
             if self._read_hardware():
-                with self._lock:
-                    self._alarm_latched = False
-                    self._telemetry = replace(
-                        self._telemetry,
-                        timestamp=time.time(),
-                        state=MachineState.IDLE,
-                        hardware_connected=True,
-                        alarm="",
-                    )
+                self._alarm_latched = False
+                self._telemetry = replace(
+                    self._telemetry,
+                    timestamp=time.time(),
+                    state=MachineState.IDLE,
+                    hardware_connected=True,
+                    alarm="",
+                )
                 return
             time.sleep(0.01)
-        self.transport.close()
         self._trace("CONNECT_TIMEOUT", bytes_received=self._received_byte_count)
-        if self._received_byte_count:
+        if self._decoder.awaiting_identification:
+            detail = "A controladora não confirmou a identificação A da nova sessão."
+        elif self._decoder.awaiting_profile:
+            detail = "A controladora não confirmou o perfil TESTPro 0x2302 (F)."
+        elif self._received_byte_count:
             preview = self._received_preview.hex(" ")
             detail = (
                 f"Foram recebidos {self._received_byte_count} bytes em formato inesperado; "
@@ -576,13 +637,10 @@ class NativeM231Backend:
             )
         else:
             detail = "Nenhum byte foi recebido da controladora."
-        error = TimeoutError(
+        raise TimeoutError(
             "A FTDI abriu, mas a controladora M231 nao enviou telemetria valida. "
             + detail
         )
-        self._trace("ERROR", operation="connect", detail=str(error))
-        self._protocol_trace.close()
-        raise error
 
     def disconnect(self) -> None:
         with self._lock:
@@ -620,11 +678,14 @@ class NativeM231Backend:
         return written
 
     def _activate_legacy_panel(self) -> None:
-        """Seleciona o painel antes da primeira leitura de telemetria."""
-        self._transport_write(
-            legacy_panel_init_frame(self.calibration.legacy_panel_meter_id),
-            "panel_init",
-        )
+        """Seleciona as unidades do painel de texto ou o medidor gráfico."""
+        if self.calibration.testpro_session:
+            units = f"  {self._display_unit:<5}".encode("ascii")
+            units += bytes([self.calibration.legacy_panel_meter_id]) + b"  mm    mm/min          "
+            frame = encode_command(ord("H"), units)
+        else:
+            frame = legacy_panel_init_frame(self.calibration.legacy_panel_meter_id)
+        self._transport_write(frame, "panel_init")
         self._panel_initialized = True
         self._panel_next_frame_monotonic = (
             time.monotonic() + self.calibration.legacy_panel_init_delay_s
@@ -657,7 +718,8 @@ class NativeM231Backend:
                 raise ValueError(f"Unidade de carga inválida: {unit}")
             self._display_unit = unit
             if self.transport.is_open:
-                self._transport_write(display_unit_frame(unit), "display_unit")
+                if self.calibration.testpro_session:
+                    self._activate_legacy_panel()
                 if self._raw is not None and self.calibration.legacy_panel_enabled:
                     force, position, _displacement = self._engineering_values(self._raw)
                     self._send_legacy_panel(
@@ -683,11 +745,6 @@ class NativeM231Backend:
     def _engineering_values(
         self, raw: M231RawTelemetry
     ) -> tuple[float, float, float]:
-        virtual_transport = self.dll_path.name.lower().startswith("virtual_d2xx")
-        if virtual_transport and raw.status_1 & VIRTUAL_POSITION_ZERO_STATUS:
-            self._position_zero_counts = raw.encoder_counts
-        if virtual_transport and raw.status_1 & VIRTUAL_FORCE_ZERO_STATUS:
-            self._load_zero_counts = raw.load_counts
         if self._position_zero_counts is None:
             self._position_zero_counts = raw.encoder_counts
         if self._load_zero_counts is None:
@@ -695,18 +752,7 @@ class NativeM231Backend:
                 raw.load_counts if self.calibration.auto_zero_on_connect else 0
             )
         load_delta = raw.load_counts - self._load_zero_counts
-        load_adjustment = (
-            self.calibration.load_adjustment_positive
-            if load_delta >= 0
-            else self.calibration.load_adjustment_negative
-        )
-        force_kn = (
-            load_delta
-            / ADC_FULL_SCALE
-            * self.calibration.adc_headroom
-            * self.calibration.load_capacity_kn
-            * load_adjustment
-        )
+        force_kn = load_delta / self.calibration.counts_per_kn(load_delta)
         position_mm = (
             (raw.encoder_counts - self._position_zero_counts)
             * self.calibration.encoder_mm_per_count
@@ -803,19 +849,30 @@ class NativeM231Backend:
         self,
         force_kn: float,
         position_mm: float,
-        displacement_mm: float,
+        speed_mm_min: float,
         *,
         force_update: bool = False,
     ) -> None:
         if not self.transport.is_open or not self.calibration.legacy_panel_enabled:
             return
+        now = time.monotonic()
+        if self.calibration.testpro_session:
+            if not self._panel_initialized:
+                self._activate_legacy_panel()
+            if (
+                force_update or not self._last_panel_update_monotonic
+                or now - self._last_panel_update_monotonic >= self.calibration.legacy_panel_update_interval_s
+            ):
+                frame = testpro_panel_frame(force_kn, position_mm, speed_mm_min, self._display_unit)
+                self._transport_write(frame, "panel_text")
+                self._last_panel_update_monotonic = now
+            return
         bitmap = render_legacy_panel_bitmap(
             force_kn,
             position_mm,
-            displacement_mm,
+            speed_mm_min,
             self._display_unit,
         )
-        now = time.monotonic()
         if self._panel_tx_queue:
             self._flush_legacy_panel(now)
             return
@@ -871,6 +928,11 @@ class NativeM231Backend:
             ):
                 self.emergency_stop("Telemetria da M231 interrompida durante o movimento")
                 return self._telemetry
+            if (
+                telemetry.hardware_connected
+                and time.monotonic() - self._last_frame_monotonic > 3.0
+            ):
+                raise TimeoutError("A controladora M231 deixou de enviar telemetria válida.")
             if abs(telemetry.force_kn) > self.force_limit_kn:
                 self.emergency_stop(
                     f"Limite de carga excedido: {telemetry.force_kn:.3f} kN"
@@ -878,6 +940,8 @@ class NativeM231Backend:
                 return self._telemetry
             if (
                 self._traction_target_force_kn is not None
+                # O alvo é do ensaio. O limite de segurança vale também no modo manual.
+                and telemetry.state == MachineState.RUNNING
                 and self._commanded_speed > 0
                 and telemetry.force_kn >= self._traction_target_force_kn
             ):
@@ -981,6 +1045,14 @@ class NativeM231Backend:
                 alarm="",
             )
 
+    def _sync_testpro_reading(self) -> None:
+        # A tara é a transição entre dois valores G em repouso. A atualização
+        # periódica pode ainda não ter exibido a última leitura após a parada.
+        self._send_legacy_panel(
+            self._telemetry.force_kn, self._telemetry.position_mm,
+            self._commanded_speed, force_update=True,
+        )
+
     def zero_position(self) -> None:
         self._read_hardware()
         with self._lock:
@@ -991,6 +1063,8 @@ class NativeM231Backend:
             # zero e o mostrador volta a deslocar.
             if self._commanded_speed:
                 self._write_speed(0.0)
+            if self.calibration.testpro_session and self._telemetry.position_mm:
+                self._sync_testpro_reading()
             self._return_target_mm = None
             self._return_direction = 0
             self._position_zero_counts = self._raw.encoder_counts
@@ -1000,18 +1074,20 @@ class NativeM231Backend:
                 displacement_mm=0.0,
                 state=MachineState.STOPPED,
             )
-            if self.dll_path.name.lower().startswith("virtual_d2xx"):
-                self._transport_write(virtual_zero_frame("position"), "zero_position")
+            if self.calibration.testpro_session:
+                self._sync_testpro_reading()
 
     def zero_force(self) -> None:
         self._read_hardware()
         with self._lock:
             if self._raw is None:
                 raise RuntimeError("Nao ha leitura da M231 para zerar a carga.")
+            if self.calibration.testpro_session and self._telemetry.force_kn:
+                self._sync_testpro_reading()
             self._load_zero_counts = self._raw.load_counts
             self._telemetry = replace(self._telemetry, force_kn=0.0)
-            if self.dll_path.name.lower().startswith("virtual_d2xx"):
-                self._transport_write(virtual_zero_frame("force"), "zero_force")
+            if self.calibration.testpro_session:
+                self._sync_testpro_reading()
 
     def begin_test(self, traction_speed_mm_min: float | None = None) -> None:
         with self._lock:
@@ -1076,18 +1152,7 @@ class NativeM231Backend:
             if expected_force is None and expected_position is None:
                 if saved_load is not None and saved_encoder is not None:
                     load_delta = int(saved_load) - int(self._load_zero_counts or 0)
-                    adjustment = (
-                        self.calibration.load_adjustment_positive
-                        if load_delta >= 0
-                        else self.calibration.load_adjustment_negative
-                    )
-                    expected_force = (
-                        load_delta
-                        / ADC_FULL_SCALE
-                        * self.calibration.adc_headroom
-                        * self.calibration.load_capacity_kn
-                        * adjustment
-                    )
+                    expected_force = load_delta / self.calibration.counts_per_kn(load_delta)
                     expected_position = (
                         (int(saved_encoder) - int(self._position_zero_counts or 0))
                         * self.calibration.encoder_mm_per_count
@@ -1159,18 +1224,7 @@ class NativeM231Backend:
                 self._traction_target_reached = True
 
     def _load_delta_for_force(self, force_kn: float) -> int:
-        adjustment = (
-            self.calibration.load_adjustment_positive
-            if force_kn >= 0
-            else self.calibration.load_adjustment_negative
-        )
-        return round(
-            force_kn
-            / self.calibration.adc_headroom
-            / self.calibration.load_capacity_kn
-            / adjustment
-            * ADC_FULL_SCALE
-        )
+        return round(force_kn * self.calibration.counts_per_kn(force_kn))
 
     def resume_test(self, sample: Sample, speed_mm_min: float | None) -> None:
         """Rearma a etapa interrompida mantendo a posição real da máquina."""

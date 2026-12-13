@@ -36,10 +36,10 @@ EXPORTS
     FT_SetBaudRate=_FT_SetBaudRate@8
     FT_SetDivisor=_FT_SetDivisor@8
     FT_SetDeadmanTimeout=_FT_SetDeadmanTimeout@8
-    FT_SetUSBParameters=_FT_SetUSBParameters@8
-    FT_SetEventNotification=_FT_SetEventNotification@8
+    FT_SetUSBParameters=_FT_SetUSBParameters@12
+    FT_SetEventNotification=_FT_SetEventNotification@12
     FT_SetBitMode=_FT_SetBitMode@12
-    FT_SetFlowControl=_FT_SetFlowControl@12
+    FT_SetFlowControl=_FT_SetFlowControl@16
     FT_SetDataCharacteristics=_FT_SetDataCharacteristics@16
     FT_SetChars=_FT_SetChars@16
     FT_GetBitMode=_FT_GetBitMode@8

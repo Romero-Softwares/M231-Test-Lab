@@ -33,28 +33,28 @@ static const UCHAR M231_CONFIGURATION_DESCRIPTOR[] = {
 };
 
 /*
- * Factory-compatible FT232R EEPROM image (64 16-bit words).  FTDIBUS reads
- * this image with vendor request 0x90 while starting the device.  Returning
- * zeroes makes the Windows driver reject the emulated FT232R with
- * STATUS_NOT_SUPPORTED.  The final word contains the FTDI checksum.
+ * FT232R EEPROM image (64 16-bit words).  FTDIBUS reads this image with
+ * vendor request 0x90 while starting the device.  Word 3 must advertise the
+ * FT232R revision (0x0600); leaving it at zero makes D2XX enumerate the USB
+ * node but reject FT_Open.  The final word contains the FTDI checksum.
  */
 static const UCHAR M231_FT232R_EEPROM[] = {
-    0x00, 0x40, 0x03, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x00, 0x40, 0x03, 0x04, 0x01, 0x60, 0x00, 0x06,
     0xA0, 0x2D, 0x08, 0x00, 0x00, 0x00, 0x98, 0x0A,
-    0xA2, 0x20, 0xC2, 0x12, 0x23, 0x10, 0x05, 0x00,
+    0xA2, 0x10, 0xC2, 0x12, 0x23, 0x10, 0x05, 0x00,
     0x0A, 0x03, 0x46, 0x00, 0x54, 0x00, 0x44, 0x00,
-    0x49, 0x00, 0x20, 0x03, 0x46, 0x00, 0x54, 0x00,
-    0x32, 0x00, 0x33, 0x00, 0x32, 0x00, 0x52, 0x00,
-    0x20, 0x00, 0x55, 0x00, 0x53, 0x00, 0x42, 0x00,
-    0x20, 0x00, 0x55, 0x00, 0x41, 0x00, 0x52, 0x00,
-    0x54, 0x00, 0x12, 0x03, 0x41, 0x00, 0x35, 0x00,
+    0x49, 0x00, 0x10, 0x03, 0x4D, 0x00, 0x32, 0x00,
+    0x32, 0x00, 0x33, 0x00, 0x50, 0x00, 0x72, 0x00,
+    0x6F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x12, 0x03, 0x41, 0x00, 0x35, 0x00,
     0x30, 0x00, 0x31, 0x00, 0x47, 0x00, 0x52, 0x00,
     0x36, 0x00, 0x59, 0x00, 0x06, 0x41, 0x3F, 0x50,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xCD, 0xFA
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x22
 };
 
 static VOID
@@ -188,9 +188,9 @@ M231CreateAndPlugIn(
     }
 
     RtlInitUnicodeString(&manufacturer, L"FTDI");
-    /* Identidade da FT232R da controladora original, tambem aceita pelo
-     * M231Pro novo que abre o primeiro dispositivo D2XX disponivel. */
-    RtlInitUnicodeString(&product, L"FT232R USB UART");
+    /* TESTPro compara a descricao antes do FT_OpenEx por descricao.
+     * Mantenha o mesmo nome no descritor de produto da EEPROM. */
+    RtlInitUnicodeString(&product, L"M223Pro");
     RtlInitUnicodeString(&serial, L"A501GR6Y");
     status = UdecxUsbDeviceInitAddStringDescriptor(deviceInit, &manufacturer, 1, 0x0409);
     if (!NT_SUCCESS(status)) {
@@ -320,7 +320,7 @@ M231CompletePendingBulkIn(
         &context->RxLength,
         M231_BUFFER_CAPACITY,
         transferBuffer + 2,
-        transferLength - 2);
+        min(transferLength - 2, 62UL)); /* FT232R: 64 bytes incluindo status */
     WdfSpinLockRelease(context->BufferLock);
     UdecxUrbSetBytesCompleted(request, copied + 2);
     UdecxUrbCompleteWithNtStatus(request, STATUS_SUCCESS);
@@ -511,6 +511,24 @@ M231EvtIoDeviceControl(
         }
         break;
 
+    case IOCTL_M231_REPLY_RX:
+        status = WdfRequestRetrieveInputBuffer(Request, 1, &buffer, &length);
+        if (NT_SUCCESS(status)) {
+            WdfSpinLockAcquire(context->BufferLock);
+            if (context->RxLength == 37 && context->RxBuffer[0] == 0x7F) {
+                context->RxLength = 0;
+            }
+            M231BufferAppend(
+                context->RxBuffer,
+                &context->RxLength,
+                M231_BUFFER_CAPACITY,
+                (const UCHAR *)buffer,
+                (ULONG)length);
+            WdfSpinLockRelease(context->BufferLock);
+            M231CompletePendingBulkIn(device);
+        }
+        break;
+
     case IOCTL_M231_PULL_TX:
         status = WdfRequestRetrieveOutputBuffer(Request, 1, &buffer, &length);
         if (NT_SUCCESS(status)) {
@@ -530,8 +548,16 @@ M231EvtIoDeviceControl(
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(M231_DRIVER_STATUS), &buffer, &length);
         if (NT_SUCCESS(status)) {
             PM231_DRIVER_STATUS driverStatus = (PM231_DRIVER_STATUS)buffer;
+            /*
+             * A leitura USB pode chegar depois do PUSH_RX. O emulador
+             * consulta o status a cada ciclo e nao publica outro quadro
+             * enquanto houver um completo na fila. Atenda a leitura tardia
+             * antes de informar o saldo, na mesma fila sequencial do PUSH
+             * e do PLUG_OUT, sem duplicar telemetria.
+             */
+            M231CompletePendingBulkIn(device);
             UNREFERENCED_PARAMETER(length);
-            driverStatus->Version = 3;
+            driverStatus->Version = 4;
             driverStatus->PluggedIn = context->PluggedIn ? 1 : 0;
             driverStatus->RxBytesQueued = context->RxLength;
             driverStatus->TxBytesQueued = context->TxLength;

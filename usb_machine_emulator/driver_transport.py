@@ -29,6 +29,7 @@ IOCTL_M231_PLUG_OUT = _ctl_code(0x801)
 IOCTL_M231_PUSH_RX = _ctl_code(0x802)
 IOCTL_M231_PULL_TX = _ctl_code(0x803)
 IOCTL_M231_GET_STATUS = _ctl_code(0x804)
+IOCTL_M231_REPLY_RX = _ctl_code(0x805)
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,7 @@ class DriverStatus:
 
 
 def decode_driver_status(payload: bytes) -> DriverStatus:
-    """Decodifica os contratos v1, v2 e v3 sem quebrar drivers instalados."""
+    """Decodifica os contratos v1 a v4 sem quebrar drivers instalados."""
     if len(payload) < 16:
         raise ValueError("Status incompleto retornado pelo driver M231.")
     version, plugged_in, rx_queued, tx_queued = struct.unpack_from("<IIII", payload)
@@ -147,6 +148,9 @@ class VirtualUsbDriver:
 
     def push_machine_bytes(self, payload: bytes) -> None:
         self._ioctl(IOCTL_M231_PUSH_RX, payload)
+
+    def push_machine_reply(self, payload: bytes) -> None:
+        self._ioctl(IOCTL_M231_REPLY_RX, payload)
 
     def pull_host_bytes(self, maximum: int = 4096) -> bytes:
         return self._ioctl(IOCTL_M231_PULL_TX, output_size=maximum)

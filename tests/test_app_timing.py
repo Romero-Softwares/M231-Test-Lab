@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from m231pro.ui.app import (
     HardwareConnectionAttempt,
@@ -14,8 +14,10 @@ from m231pro.ui.app import (
     acquired_samples,
     chart_position_marks,
     current_machine_connection_presentation,
+    format_acquisition_interval,
     format_chart_force,
     format_csv_number,
+    format_distance_mm,
     format_duration_display,
     format_elapsed_display,
     format_local_datetime,
@@ -32,6 +34,7 @@ from m231pro.core.simulation import (
     TestStep,
     compression_return_template,
     traction_pin_template,
+    traction_spring_template,
 )
 from m231pro.hardware.backend import MachineState
 from m231pro.hardware.backend import MachineTelemetry
@@ -39,6 +42,20 @@ from m231pro.hardware.ftdi import FtdiDevice, FtdiProbeResult
 
 
 class TestAppTiming(unittest.TestCase):
+    def test_acquisition_interval_uses_each_test_unit(self):
+        compression = compression_return_template()
+        compression.acquisition_interval_mm = 2.5
+        self.assertEqual("2.5 mm", format_acquisition_interval(compression))
+        for traction in (traction_pin_template(), traction_spring_template()):
+            with self.subTest(specimen=traction.specimen_type):
+                traction.acquisition_interval_s = 0.25
+                self.assertEqual("0.25 s", format_acquisition_interval(traction))
+
+    def test_distance_display_only_removes_negative_sign_at_rounded_zero(self):
+        self.assertEqual("0,00 mm", format_distance_mm(-0.0))
+        self.assertEqual("0,00 mm", format_distance_mm(-0.004))
+        self.assertEqual("-0,01 mm", format_distance_mm(-0.006))
+
     def test_persisted_utc_datetime_is_displayed_in_local_timezone(self):
         value = "2026-12-06T17:16:24+00:00"
         expected = datetime.fromisoformat(value).astimezone().strftime(
@@ -548,7 +565,8 @@ class TestAppTiming(unittest.TestCase):
         class NativeBackend:
             is_physical = True
 
-            def __init__(self, dll_path, device_index=0, device_serial_number=None):
+            def __init__(self, dll_path, device_index=0, device_serial_number=None, calibration=None):
+                self.calibration = calibration
                 self.dll_path = dll_path
                 self.device_index = device_index
                 self.device_serial_number = device_serial_number
@@ -581,7 +599,22 @@ class TestAppTiming(unittest.TestCase):
         self.assertIsInstance(app.machine.backend, NativeBackend)
         self.assertTrue(app.machine.backend.connected)
         self.assertEqual(2, app.machine.backend.device_index)
+        self.assertEqual("M231", app._controller_serial)
+        self.assertTrue(app.machine.backend.calibration.legacy_panel_enabled)
+        self.assertFalse(app.machine.backend.calibration.auto_zero_on_connect)
         self.assertEqual("Conex\u00e3o OK", app.status_var.value)
+
+    def test_reconnect_never_follows_a_different_controller(self):
+        other = FtdiDevice(0, "OTHER", "M223Pro", 5, 0, 0, 0)
+        probe = FtdiProbeResult(True, (other,), "", Path("ftd2xx64.dll"))
+        with (
+            patch("m231pro.ui.app.probe_project_ftdi", return_value=probe),
+            patch("m231pro.ui.app.NativeM231Backend") as backend,
+        ):
+            attempt = TestProLabApp._attempt_hardware_connection(expected_serial="A501GR6Y")
+        backend.assert_not_called()
+        self.assertIsNone(attempt.backend)
+        self.assertIn("A501GR6Y", str(attempt.error))
 
     def test_busy_ftdi_is_reported_without_opening_native_backend(self):
         class Variable:
@@ -788,7 +821,7 @@ class TestAppTiming(unittest.TestCase):
         )
 
         self.assertIn("OFFLINE", label)
-        self.assertIn("sistema disponivel", label)
+        self.assertIn("sistema disponível", label)
         self.assertIn("continua funcionando normalmente", detail)
 
     def test_detected_machine_changes_only_connection_presentation(self):
@@ -836,6 +869,39 @@ class TestAppTiming(unittest.TestCase):
         self.assertTrue(app._running)
         self.assertIsNotNone(app._engine)
         self.assertIn("sensor", app.status_var.value.lower())
+
+    def test_stale_stopped_telemetry_does_not_cancel_a_new_run(self):
+        stopped = MachineTelemetry(
+            timestamp=99.0,
+            force_kn=0.0,
+            position_mm=0.0,
+            displacement_mm=0.0,
+            elapsed_s=0.0,
+            state=MachineState.STOPPED,
+            hardware_connected=True,
+        )
+
+        class PhysicalBackend:
+            is_physical = True
+
+        class Machine:
+            backend = PhysicalBackend()
+
+            def telemetry(self):
+                return stopped
+
+        app = TestProLabApp.__new__(TestProLabApp)
+        app.machine = Machine()
+        app._running = True
+        app._paused = False
+        app._current_run_started_at_epoch = 100.0
+        app._last_machine_position = None
+        app.after = Mock()
+
+        app._poll_machine()
+
+        self.assertTrue(app._running)
+        app.after.assert_called_once_with(100, app._poll_machine)
 
     def test_offline_traction_does_not_start_continuous_motor_motion(self):
         class Variable:
@@ -1133,6 +1199,7 @@ class TestAppTiming(unittest.TestCase):
         class RecordingCanvas:
             def __init__(self):
                 self.texts = []
+                self.master = Mock(spec=["cget", "configure"])
 
             def delete(self, *_args, **_kwargs):
                 pass
@@ -1174,6 +1241,16 @@ class TestAppTiming(unittest.TestCase):
             if str(kwargs.get("text", "")).endswith(" kN")
         ]
         self.assertEqual(["1.5 kN", "2.25 kN", "3.75 kN"], load_labels)
+        canvas.master.configure.assert_called_with(text="Aquisições do ensaio — posição × tempo")
+
+        app.samples = []
+        app._result_program = None
+        app.program = traction_pin_template()
+        app._draw_chart()
+        canvas.master.configure.assert_called_with(text="Aquisições do ensaio — carga × tempo")
+        self.assertIn("Execute um ensaio para visualizar as aquisições", [
+            kwargs.get("text") for _args, kwargs in canvas.texts
+        ])
 
     def test_chart_and_csv_source_contains_only_real_acquisitions(self):
         samples = [

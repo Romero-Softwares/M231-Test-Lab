@@ -46,7 +46,7 @@ typedef struct _M231_HANDLE {
 static const wchar_t *MAPPING_NAME = L"Local\\M231VirtualD2xx";
 static const wchar_t *MUTEX_NAME = L"Local\\M231VirtualD2xxMutex";
 static const char *SERIAL = "A501GR6Y";
-static const char *DESCRIPTION = "FT232R USB UART";
+static const char *DESCRIPTION = "M223Pro";
 
 static void append_str(char *dst, size_t dstSize, size_t *pos, const char *src) {
     while (*src != '\0' && (*pos + 1) < dstSize) {
@@ -365,14 +365,14 @@ __declspec(dllexport) DWORD WINAPI FT_Open(int index, void **output) {
             shim_log("Limpando ClientPid morto: %lu", (unsigned long)shared->ClientPid);
             shared->ClientPid = 0;
         } else {
-            shim_log("FT_Open -> FT_DEVICE_NOT_OPENED (ClientPid %lu ainda ativo)",
-                     (unsigned long)shared->ClientPid);
-            unlock_handle(handle);
-            UnmapViewOfFile(shared);
-            CloseHandle(mutex);
-            CloseHandle(mapping);
-            HeapFree(GetProcessHeap(), 0, handle);
-            return FT_DEVICE_NOT_OPENED;
+            /*
+             * TESTPro pode manter o processo vivo depois de perder a sessao
+             * USB. Nessa situacao o PID continua ativo, mas o handle antigo
+             * nao e reutilizado; negar FT_Open deixa o dispositivo preso ate
+             * encerrar o programa. O ultimo cliente que abre assume o canal.
+             */
+            shim_log("FT_Open retomando canal: substituindo ClientPid ativo %lu por %lu",
+                     (unsigned long)shared->ClientPid, (unsigned long)curPid);
         }
     }
 
@@ -486,6 +486,10 @@ __declspec(dllexport) DWORD WINAPI FT_Read(void *raw, void *buffer, DWORD reques
     for (;;) {
         status = lock_handle(handle);
         if (status != FT_OK) return status;
+        if (handle->Shared->ClientPid != GetCurrentProcessId()) {
+            unlock_handle(handle);
+            return FT_DEVICE_NOT_OPENED;
+        }
         if (handle->Shared->RxLength != 0) {
             DWORD count = min(requested, handle->Shared->RxLength);
             BYTE *rx = (BYTE *)handle->Shared + M231_RX_OFFSET;
@@ -513,6 +517,10 @@ __declspec(dllexport) DWORD WINAPI FT_Write(void *raw, const void *buffer, DWORD
     if (status != FT_OK || buffer == NULL || written == NULL) return status != FT_OK ? status : FT_INVALID_PARAMETER;
     status = lock_handle(handle);
     if (status != FT_OK) return status;
+    if (handle->Shared->ClientPid != GetCurrentProcessId()) {
+        unlock_handle(handle);
+        return FT_DEVICE_NOT_OPENED;
+    }
     count = min(requested, M231_CAPACITY - handle->Shared->TxLength);
     tx = (BYTE *)handle->Shared + M231_TX_OFFSET + handle->Shared->TxLength;
     memcpy(tx, buffer, count);
@@ -566,7 +574,9 @@ __declspec(dllexport) DWORD WINAPI FT_GetStatus(void *raw, DWORD *rx, DWORD *tx,
     M231_HANDLE *handle; DWORD status = validate_handle(raw, &handle);
     if (status != FT_OK) return status;
     status = lock_handle(handle); if (status != FT_OK) return status;
-    if (rx) *rx = handle->Shared->RxLength; if (tx) *tx = 0; if (events) *events = 0;
+    if (rx) *rx = handle->Shared->RxLength;
+    if (tx) *tx = handle->Shared->TxLength;
+    if (events) *events = 0;
     unlock_handle(handle); return FT_OK;
 }
 
@@ -607,7 +617,17 @@ __declspec(dllexport) DWORD WINAPI FT_GetDeviceInfo(void *raw, DWORD *type, DWOR
 #define SIMPLE3(name, type2, type3) __declspec(dllexport) DWORD WINAPI name(void *h, type2 a, type3 b) { M231_HANDLE *x; (void)a; (void)b; return validate_handle(h, &x); }
 #define SIMPLE4(name, type2, type3, type4) __declspec(dllexport) DWORD WINAPI name(void *h, type2 a, type3 b, type4 c) { M231_HANDLE *x; (void)a; (void)b; (void)c; return validate_handle(h, &x); }
 
-SIMPLE1(FT_ResetDevice)
+__declspec(dllexport) DWORD WINAPI FT_ResetDevice(void *raw) {
+    M231_HANDLE *handle;
+    DWORD status = validate_handle(raw, &handle);
+    if (status != FT_OK) return status;
+    status = lock_handle(handle);
+    if (status != FT_OK) return status;
+    handle->Shared->RxLength = 0;
+    handle->Shared->TxLength = 0;
+    unlock_handle(handle);
+    return FT_OK;
+}
 SIMPLE1(FT_CyclePort)
 SIMPLE1(FT_SetBreakOn)
 SIMPLE1(FT_SetBreakOff)
@@ -619,10 +639,10 @@ SIMPLE1(FT_EraseEE)
 SIMPLE2(FT_SetBaudRate, DWORD)
 SIMPLE2(FT_SetDivisor, DWORD)
 SIMPLE2(FT_SetDeadmanTimeout, DWORD)
-SIMPLE2(FT_SetUSBParameters, DWORD)
-SIMPLE2(FT_SetEventNotification, DWORD)
+SIMPLE3(FT_SetUSBParameters, DWORD, DWORD)
+SIMPLE3(FT_SetEventNotification, DWORD, void *)
 SIMPLE3(FT_SetBitMode, BYTE, BYTE)
-SIMPLE3(FT_SetFlowControl, USHORT, BYTE)
+SIMPLE4(FT_SetFlowControl, USHORT, BYTE, BYTE)
 SIMPLE4(FT_SetDataCharacteristics, BYTE, BYTE, BYTE)
 SIMPLE4(FT_SetChars, BYTE, BYTE, BYTE)
 

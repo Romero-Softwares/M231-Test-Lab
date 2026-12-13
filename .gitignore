@@ -16,6 +16,11 @@ data/*.sqlite3-*
 data/.m231-pairing-*.png
 data/ui-language.json
 m231_shim.log
+usb_machine_emulator/.runtime/usb-*.jsonl
+usb_machine_emulator/.runtime/usb-*.stop
+usb_machine_emulator/.runtime/usb-*.log
+usb_machine_emulator/.runtime/capture*.log
+usb_machine_emulator/.runtime/stop-*
 output/
 tmp/
 

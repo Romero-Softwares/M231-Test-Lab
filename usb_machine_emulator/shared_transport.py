@@ -6,6 +6,7 @@ import os
 import struct
 
 from usb_machine_emulator.driver_transport import DriverStatus, VirtualUsbDriver
+from usb_machine_emulator.protocol import for_m223_usb
 
 
 MAPPING_NAME = "Local\\M231VirtualD2xx"
@@ -21,6 +22,7 @@ TOTAL_SIZE = HEADER_SIZE + 2 * BUFFER_CAPACITY
 _HEADER = struct.Struct("<IIIIIIIIIQ")
 _INFINITE = 0xFFFFFFFF
 _WAIT_OBJECT_0 = 0
+_ERROR_ALREADY_EXISTS = 183
 _PAGE_READWRITE = 0x04
 _FILE_MAP_ALL_ACCESS = 0x000F001F
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -135,6 +137,7 @@ class SharedD2xxTransport:
             mutex = kernel32.CreateMutexW(ctypes.byref(attributes), False, MUTEX_NAME)
             if not mutex:
                 raise ctypes.WinError(ctypes.get_last_error())
+            ctypes.set_last_error(0)
             mapping_handle = kernel32.CreateFileMappingW(
                 _INVALID_HANDLE_VALUE,
                 ctypes.byref(attributes),
@@ -143,9 +146,19 @@ class SharedD2xxTransport:
                 TOTAL_SIZE,
                 MAPPING_NAME,
             )
+            mapping_error = ctypes.get_last_error()
             if not mapping_handle:
                 kernel32.CloseHandle(mutex)
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise ctypes.WinError(mapping_error)
+            # Duas instâncias disputariam os comandos e intercalariam leituras
+            # de máquinas diferentes. Nunca limpe a fila de uma sessão aberta.
+            if mapping_error == _ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(mapping_handle)
+                kernel32.CloseHandle(mutex)
+                raise OSError(
+                    "Canal D2XX em uso. Feche a sessão anterior do emulador "
+                    "e do TESTPro antes de reabrir o painel."
+                )
             address = kernel32.MapViewOfFile(
                 mapping_handle, _FILE_MAP_ALL_ACCESS, 0, 0, TOTAL_SIZE
             )
@@ -259,7 +272,8 @@ class SharedD2xxTransport:
             if remaining > 0:
                 mapping.move_slice(TX_OFFSET, TX_OFFSET + count, remaining)
             values[6] = remaining
-            values[7] = (values[7] + 1) & 0xFFFFFFFF  # host_read_count
+            # O slot ReadCount pertence a FT_Read no cliente; consumir TX aqui
+            # nao comprova que o TESTPro recebeu telemetria.
             self._write_header(*values)
             return payload
 
@@ -280,6 +294,25 @@ class SharedD2xxTransport:
                 current = remaining
             mapping.write_slice(RX_OFFSET + current, payload)
             values[5] = current + len(payload)
+            self._write_header(*values)
+
+    def push_machine_reply(self, payload: bytes) -> None:
+        """Replace stale queued telemetry so a protocol handshake can finish."""
+        if not payload:
+            return
+        if len(payload) > BUFFER_CAPACITY:
+            payload = payload[-BUFFER_CAPACITY:]
+        with self._locked():
+            mapping = self._require_mapping()
+            values = list(self._read_header())
+            queued = min(values[5], BUFFER_CAPACITY)
+            if queued == 37 and mapping.read_slice(RX_OFFSET, RX_OFFSET + 1) == b"\x7f":
+                values[5] = 0
+                queued = 0
+            if queued + len(payload) > BUFFER_CAPACITY:
+                raise BufferError("A fila D2XX nao comporta a resposta do protocolo.")
+            mapping.write_slice(RX_OFFSET + queued, payload)
+            values[5] = queued + len(payload)
             self._write_header(*values)
 
     def status_info(self) -> DriverStatus:
@@ -372,11 +405,25 @@ class PhysicalAndSharedTransport:
             return
         shared_queued = self._shared.status_info().rx_bytes_queued
         if shared_queued == 0 or shared_queued < frame_len:
-            self._shared.push_machine_bytes(payload)
+            # A DLL D2XX virtual anuncia M223Pro, portanto ambos os caminhos
+            # precisam receber o layout de telemetria M223.
+            self._shared.push_machine_bytes(for_m223_usb(payload))
         if self._physical_available:
             phys_queued = self._physical.status_info().rx_bytes_queued
             if phys_queued == 0 or phys_queued < frame_len:
-                self._physical.push_machine_bytes(payload)
+                self._physical.push_machine_bytes(for_m223_usb(payload))
+
+    def push_machine_reply(self, payload: bytes) -> None:
+        self._shared.push_machine_reply(for_m223_usb(payload))
+        if self._physical_available:
+            status = self._physical.status_info()
+            if status.version >= 4:
+                self._physical.push_machine_reply(for_m223_usb(payload))
+            elif status.rx_bytes_queued == 0:
+                # Driver v3 does not support prioritized replies. Keep its
+                # legacy behavior while the shared D2XX channel completes the
+                # handshake without waiting for telemetry to drain.
+                self._physical.push_machine_bytes(for_m223_usb(payload))
 
     def status_info(self) -> DriverStatus:
         shared = self._shared.status_info()

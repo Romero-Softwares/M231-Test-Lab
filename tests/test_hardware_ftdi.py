@@ -13,6 +13,7 @@ from m231pro.hardware.ftdi import (
     pe_bitness,
     probe_ftdi,
     probe_project_ftdi,
+    select_m231_device,
 )
 
 
@@ -69,6 +70,11 @@ class RecordingD2xxLibrary:
 
 
 class TestFtdiProbe(unittest.TestCase):
+    def test_testpro_description_identifies_controller_among_ftdi_devices(self):
+        other = FtdiDevice(0, "OTHER", "FT232R USB UART", 5, 0, 0, 0)
+        controller = FtdiDevice(1, "A501GR6Y", "M223Pro", 5, 0, 0, 0)
+        self.assertIs(select_m231_device((other, controller)), controller)
+
     def test_m231_uses_the_exact_connection_parameters(self):
         # Parâmetros observados na inicialização do TESTPro legado.
         settings = D2xxConnectionSettings()
@@ -123,7 +129,7 @@ class TestFtdiProbe(unittest.TestCase):
         self.assertEqual("FT_OpenEx", library.calls[0][0])
         self.assertEqual(1, library.calls[0][1][1])
 
-    def test_transport_falls_back_to_selected_index_when_serial_is_stale(self):
+    def test_transport_does_not_open_a_reassigned_index_when_serial_is_stale(self):
         library = RecordingD2xxLibrary()
 
         def serial_not_found(*args):
@@ -138,12 +144,10 @@ class TestFtdiProbe(unittest.TestCase):
         )
         transport._load = lambda: library
 
-        transport.open(index=4)
-
-        self.assertEqual(
-            ["FT_OpenEx", "FT_Open", "FT_ResetDevice"],
-            [name for name, _args in library.calls[:3]],
-        )
+        with self.assertRaisesRegex(RuntimeError, "FT_STATUS 2"):
+            transport.open(index=4)
+        self.assertEqual(["FT_OpenEx"], [name for name, _args in library.calls])
+        self.assertFalse(transport.is_open)
 
     def test_transport_reproduces_legacy_activation_delays(self):
         library = RecordingD2xxLibrary()
@@ -209,112 +213,43 @@ class TestFtdiProbe(unittest.TestCase):
         self.assertIsNotNone(selected)
         self.assertEqual(path.name, selected.name)
 
-    def test_virtual_dll_is_selected_before_physical_probe_when_emulator_is_active(self):
-        process_bits = struct.calcsize("P") * 8
-        machine = 0x8664 if process_bits == 64 else 0x014C
+    def test_only_the_standard_d2xx_is_probed_even_with_an_old_mode_setting(self):
+        bits = struct.calcsize("P") * 8
+        machine = 0x8664 if bits == 64 else 0x014C
+        device = FtdiDevice(0, "A501GR6Y", "M223Pro", 5, 0, 0, 0)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            physical = root / "ftd2xx64.dll" if process_bits == 64 else root / "ftd2xx.dll"
-            virtual = root / "virtual_d2xx64.dll" if process_bits == 64 else root / "virtual_d2xx.dll"
-            write_minimal_pe(physical, machine)
-            write_minimal_pe(virtual, machine)
-            device = FtdiDevice(0, "REAL-M231", "M231 FTDI", 0, 0, 0, 0)
+            standard = root / ("ftd2xx64.dll" if bits == 64 else "ftd2xx.dll")
+            shim = root / ("virtual_d2xx64.dll" if bits == 64 else "virtual_d2xx.dll")
+            write_minimal_pe(standard, machine)
+            write_minimal_pe(shim, machine)
+            for mode in ("", "virtual", "physical"):
+                for devices in ((), (device,)):
+                    expected = FtdiProbeResult(True, devices, "", standard)
+                    with (
+                        self.subTest(mode=mode, devices=devices),
+                        patch.dict("os.environ", {"M231PRO_HARDWARE_MODE": mode}),
+                        patch("m231pro.hardware.ftdi.probe_ftdi", return_value=expected) as probe,
+                    ):
+                        self.assertIs(expected, probe_project_ftdi(root))
+                        probe.assert_called_once_with(standard.resolve())
 
-            probed = []
-
-            def fake_probe(path):
-                probed.append(Path(path).name)
-                if Path(path).name == physical.name:
-                    return FtdiProbeResult(True, (device,), "maquina real", Path(path))
-                return FtdiProbeResult(True, (device,), "emulador", Path(path))
-
-            with patch.dict("os.environ", {"M231PRO_HARDWARE_MODE": "virtual"}), patch(
-                "m231pro.hardware.ftdi._virtual_d2xx_is_active", return_value=True
-            ), patch(
-                "m231pro.hardware.ftdi.probe_ftdi", side_effect=fake_probe
-            ):
-                result = probe_project_ftdi(root)
-
-        self.assertEqual(virtual.name, result.dll_path.name)
-        self.assertEqual((device,), result.devices)
-        self.assertEqual([virtual.name], probed)
-
-    def test_physical_dll_remains_default_without_explicit_virtual_mode(self):
-        process_bits = struct.calcsize("P") * 8
-        machine = 0x8664 if process_bits == 64 else 0x014C
+    def test_missing_standard_dll_does_not_activate_a_shim(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            physical = root / "ftd2xx64.dll" if process_bits == 64 else root / "ftd2xx.dll"
-            virtual = root / "virtual_d2xx64.dll" if process_bits == 64 else root / "virtual_d2xx.dll"
-            write_minimal_pe(physical, machine)
-            write_minimal_pe(virtual, machine)
-            device = FtdiDevice(0, "A501GR6Y", "M231 virtual", 5, 0, 0, 0)
+            write_minimal_pe(root / "virtual_d2xx64.dll", 0x8664)
+            write_minimal_pe(root / "virtual_d2xx.dll", 0x014C)
+            with patch("m231pro.hardware.ftdi.probe_ftdi") as probe:
+                self.assertFalse(probe_project_ftdi(root).available)
+                probe.assert_not_called()
 
-            def fake_probe(path):
-                if Path(path).name == physical.name:
-                    return FtdiProbeResult(True, (device,), "maquina real", Path(path))
-                raise AssertionError("a DLL virtual nao deve ser sondada sem opt-in")
-
-            with patch.dict("os.environ", {}, clear=True), patch(
-                "m231pro.hardware.ftdi._virtual_d2xx_is_active", return_value=True
-            ), patch("m231pro.hardware.ftdi.probe_ftdi", side_effect=fake_probe):
-                result = probe_project_ftdi(root)
-
-        self.assertEqual(physical.name, result.dll_path.name)
-        self.assertEqual((device,), result.devices)
-
-    def test_virtual_dll_wins_when_physical_dll_has_no_device(self):
-        process_bits = struct.calcsize("P") * 8
-        machine = 0x8664 if process_bits == 64 else 0x014C
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            physical = root / "ftd2xx64.dll" if process_bits == 64 else root / "ftd2xx.dll"
-            virtual = root / "virtual_d2xx64.dll" if process_bits == 64 else root / "virtual_d2xx.dll"
-            write_minimal_pe(physical, machine)
-            write_minimal_pe(virtual, machine)
-            device = FtdiDevice(0, "A501GR6Y", "FT232R USB UART", 5, 0, 0, 0)
-
-            def fake_probe(path):
-                if Path(path).name == physical.name:
-                    return FtdiProbeResult(True, (), "fisica sem dispositivo", Path(path))
-                return FtdiProbeResult(True, (device,), "emulador ativo", Path(path))
-
-            with patch.dict("os.environ", {"M231PRO_HARDWARE_MODE": "virtual"}), patch(
-                "m231pro.hardware.ftdi._virtual_d2xx_is_active", return_value=True
-            ), patch(
-                "m231pro.hardware.ftdi.probe_ftdi", side_effect=fake_probe
-            ):
-                result = probe_project_ftdi(root)
-
-        self.assertEqual(virtual.name, result.dll_path.name)
-        self.assertEqual((device,), result.devices)
-
-    def test_virtual_dll_wins_when_physical_dll_only_sees_anonymous_usb_host(self):
-        process_bits = struct.calcsize("P") * 8
-        machine = 0x8664 if process_bits == 64 else 0x014C
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            physical = root / "ftd2xx64.dll" if process_bits == 64 else root / "ftd2xx.dll"
-            virtual = root / "virtual_d2xx64.dll" if process_bits == 64 else root / "virtual_d2xx.dll"
-            write_minimal_pe(physical, machine)
-            write_minimal_pe(virtual, machine)
-            anonymous = FtdiDevice(0, "", "", 3, 0, 0, 1)
-            device = FtdiDevice(0, "A501GR6Y", "FT232R USB UART", 5, 0, 0, 0)
-
-            def fake_probe(path):
-                if Path(path).name == physical.name:
-                    return FtdiProbeResult(True, (anonymous,), "USB virtual anonimo", Path(path))
-                return FtdiProbeResult(True, (device,), "emulador ativo", Path(path))
-
-            with patch.dict("os.environ", {"M231PRO_HARDWARE_MODE": "virtual"}), patch(
-                "m231pro.hardware.ftdi._virtual_d2xx_is_active", return_value=True
-            ), patch(
-                "m231pro.hardware.ftdi.probe_ftdi", side_effect=fake_probe
-            ):
-                result = probe_project_ftdi(root)
-
-        self.assertEqual(virtual.name, result.dll_path.name)
-        self.assertEqual((device,), result.devices)
+    def test_unknown_or_ambiguous_usb_devices_are_not_selected(self):
+        other = FtdiDevice(0, "FT123", "FT232R USB UART", 5, 0, 0, 0)
+        first = FtdiDevice(1, "A501GR6Y", "M223Pro", 5, 0, 0, 0)
+        second = FtdiDevice(2, "OTHER", "M223Pro", 5, 0, 0, 0)
+        self.assertIsNone(select_m231_device((other,)))
+        self.assertIsNone(select_m231_device((first, second)))
+        self.assertIsNone(select_m231_device((first, first)))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -20,6 +21,7 @@ class MachinePanel(tk.Tk):
         super().__init__()
         self.controller = controller
         self.period_ms = period_ms
+        self._next_display = 0.0
         self.title("M231 — Painel da máquina virtual")
         self.geometry("620x480")
         self.minsize(560, 480)
@@ -43,7 +45,7 @@ class MachinePanel(tk.Tk):
         ).pack(anchor="w")
         ttk.Label(
             body,
-            text="Compatível somente com o M231Pro.",
+            text="M231Pro e TESTPro via USB virtual",
             style="Panel.TLabel",
         ).pack(anchor="w", pady=(2, 12))
 
@@ -185,10 +187,13 @@ class MachinePanel(tk.Tk):
             self.speed_var.set(
                 f"VELOC.   {snapshot.speed_mm_min:+09.1f} mm/min".replace(".", ",")
             )
-            self.frames_var.set(
-                f"USB: sincronizada • {snapshot.compatibility_text} • "
-                f"{snapshot.frame_count:08d} quadros"
-            )
+            if snapshot.legacy_panel_text:
+                self.frames_var.set(f"Visor TESTPro (carga / posição / ajuste): {snapshot.legacy_panel_text}")
+            else:
+                self.frames_var.set(
+                    f"USB: sincronizada • {snapshot.compatibility_text} • "
+                    f"{snapshot.frame_count:08d} quadros"
+                )
         else:
             self.position_var.set("POSIÇÃO  ----- mm")
             self.force_var.set(f"CARGA    ----- {snapshot.force_unit}")
@@ -216,14 +221,19 @@ class MachinePanel(tk.Tk):
         if self._closing:
             return
         try:
-            self.update_snapshot(self.controller.tick())
+            now = time.monotonic()
+            snapshot = self.controller.tick(now)
+            if now >= self._next_display:
+                self.update_snapshot(snapshot)
+                self._next_display = now + self.period_ms / 1000
         except (OSError, RuntimeError) as error:
             self.status_var.set("COMUNICAÇÃO INTERROMPIDA")
             self.status_label.configure(foreground="#ff7474")
             self._set_controls(False)
             self.frames_var.set(str(error))
         else:
-            self.after(self.period_ms, self._poll)
+            # O TESTPro atualiza o visor aproximadamente a cada 100 amostras.
+            self.after(2 if self.controller.testpro_active else self.period_ms, self._poll)
 
     def _close(self) -> None:
         self._closing = True

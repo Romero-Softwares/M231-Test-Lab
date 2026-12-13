@@ -17,8 +17,6 @@ $PackageName = $Version
 $BuiltPackageRoot = Join-Path $ReleaseRoot $PackageName
 $DriverPath = Join-Path $ProjectRoot "driver\ftd2xx.dll"
 $Driver64Path = Join-Path $ProjectRoot "driver\ftd2xx64.dll"
-$VirtualDriverPath = Join-Path $ProjectRoot "driver\virtual_d2xx.dll"
-$VirtualDriver64Path = Join-Path $ProjectRoot "driver\virtual_d2xx64.dll"
 $IconPath = Join-Path $ProjectRoot "assets\m231pro-icon.ico"
 
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
@@ -34,10 +32,8 @@ $ZipPath = Join-Path $ReleaseRoot "$PackageName-Windows-$ArchitectureLabel.zip"
 if (-not (Test-Path -LiteralPath $DriverPath -PathType Leaf)) {
     throw "DLL D2XX do projeto nao encontrada: $DriverPath"
 }
-if (-not (Test-Path -LiteralPath $Driver64Path -PathType Leaf) -or
-    -not (Test-Path -LiteralPath $VirtualDriverPath -PathType Leaf) -or
-    -not (Test-Path -LiteralPath $VirtualDriver64Path -PathType Leaf)) {
-    throw "O pacote precisa conter as DLLs D2XX x86 e x64, fisica e virtual."
+if (-not (Test-Path -LiteralPath $Driver64Path -PathType Leaf)) {
+    throw "DLL D2XX do projeto nao encontrada: $Driver64Path"
 }
 if (-not (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
     throw "Icone do aplicativo nao encontrado: $IconPath"
@@ -64,12 +60,10 @@ if (Test-Path -LiteralPath $PackageRoot) {
 }
 Move-Item -LiteralPath $BuiltPackageRoot -Destination $PackageRoot
 
-$PackagedDrivers = @(Get-ChildItem -LiteralPath $PackageRoot -Recurse -File |
-    Where-Object { $_.Name -in @("ftd2xx.dll", "ftd2xx64.dll", "virtual_d2xx.dll", "virtual_d2xx64.dll") })
+$PackagedDrivers = @(Get-ChildItem -LiteralPath (Join-Path $PackageRoot "_internal\driver") -File -Filter "*.dll")
 $PackagedDriverNames = @($PackagedDrivers | Select-Object -ExpandProperty Name | Sort-Object)
-if ($PackagedDrivers.Count -ne 4 -or
-    ($PackagedDriverNames -join ",") -ne "ftd2xx.dll,ftd2xx64.dll,virtual_d2xx.dll,virtual_d2xx64.dll") {
-    throw "O pacote deve conter as DLLs D2XX física e virtual x86/x64."
+if (($PackagedDriverNames -join ",") -ne "ftd2xx.dll,ftd2xx64.dll") {
+    throw "O pacote deve conter somente as DLLs FTDI D2XX x86/x64."
 }
 
 if (Test-Path -LiteralPath $ZipPath -PathType Leaf) {
