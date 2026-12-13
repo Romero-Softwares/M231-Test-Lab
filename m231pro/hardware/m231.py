@@ -423,43 +423,13 @@ class M231ProtocolTrace:
         self._handle = None
 
     def open(self) -> None:
-        if self.path is None or self._handle is not None:
-            return
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._handle = self.path.open("a", encoding="utf-8")
-        except OSError:
-            self._handle = None
+        return
 
     def write(self, event: str, **fields: object) -> None:
-        if self._handle is None:
-            return
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
-        millis = int(time.time() * 1000) % 1000
-        details = " ".join(f"{key}={value!s}" for key, value in fields.items())
-        line = f"{stamp}.{millis:03d} session={self.session} {event}"
-        if details:
-            line += " " + details
-        try:
-            self._handle.write(line + "\n")
-            self._handle.flush()
-        except OSError:
-            try:
-                self._handle.close()
-            except OSError:
-                pass
-            finally:
-                self._handle = None
+        return
 
     def close(self) -> None:
-        if self._handle is None:
-            return
-        try:
-            self._handle.close()
-        except OSError:
-            pass
-        finally:
-            self._handle = None
+        return
 
 
 TransportFactory = Callable[[str | Path, D2xxConnectionSettings], ByteTransport]
@@ -661,7 +631,7 @@ class NativeM231Backend:
         self._protocol_trace.close()
 
     def _trace(self, event: str, **fields: object) -> None:
-        self._protocol_trace.write(event, **fields)
+        return
 
     def _transport_write(self, payload: bytes, operation: str) -> int:
         self._trace(
