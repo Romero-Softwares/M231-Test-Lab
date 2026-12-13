@@ -17,6 +17,8 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
+from PIL import Image, ImageColor, ImageDraw, ImageTk
+
 from m231pro.config import (
     APP_ICON,
     DATA_ROOT,
@@ -582,52 +584,67 @@ class TestProLabApp(tk.Tk):
             padding=(8, 5),
         )
         style.configure(
-            "Movement.TButton",
-            font=("Segoe UI Symbol", 10, "bold"),
-            padding=(8, 5),
+            "Machine.TLabel", font=("Segoe UI", 13, "bold"), anchor="center",
+            background="#18344f", foreground="white", padding=(8, 3),
         )
-        style.configure(
-            "MovementStop.TButton",
-            font=("Segoe UI Symbol", 10, "bold"),
-            foreground="#a40000",
-            padding=(8, 5),
-        )
-        style.configure(
-            "MovementUpActive.TButton",
-            font=("Segoe UI Symbol", 10, "bold"),
-            foreground="#ffffff",
-            background="#167447",
-            padding=(8, 5),
-        )
-        style.map(
-            "MovementUpActive.TButton",
-            background=[("active", "#125c39")],
-            foreground=[("active", "#ffffff")],
-        )
-        style.configure(
-            "MovementDownActive.TButton",
-            font=("Segoe UI Symbol", 10, "bold"),
-            foreground="#ffffff",
-            background="#b45309",
-            padding=(8, 5),
-        )
-        style.map(
-            "MovementDownActive.TButton",
-            background=[("active", "#8f4307")],
-            foreground=[("active", "#ffffff")],
-        )
-        style.configure(
-            "MovementStopActive.TButton",
-            font=("Segoe UI Symbol", 10, "bold"),
-            foreground="#ffffff",
-            background="#b42318",
-            padding=(8, 5),
-        )
-        style.map(
-            "MovementStopActive.TButton",
-            background=[("active", "#8f1c13")],
-            foreground=[("active", "#ffffff")],
-        )
+        self._build_control_styles(style)
+
+    def _build_control_styles(self, style: ttk.Style) -> None:
+        self._control_images = []
+
+        def face(top, bottom, outline, brightness=1.0):
+            # Render once at 4x for smooth corners. Tk stretches only the middle.
+            size = 120
+            image = Image.new("RGBA", (size, size))
+            draw = ImageDraw.Draw(image)
+            start, end = ImageColor.getrgb(top), ImageColor.getrgb(bottom)
+            for y in range(size):
+                t = y / (size - 1)
+                color = tuple(min(255, round((a + (b - a) * t) * brightness))
+                              for a, b in zip(start, end))
+                draw.line((0, y, size, y), fill=color)
+            mask = Image.new("L", image.size)
+            bounds = (0, 0, size - 1, size - 1)
+            ImageDraw.Draw(mask).rounded_rectangle(bounds, 32, fill=255)
+            image.putalpha(mask)
+            draw.rounded_rectangle(bounds, 32, outline=outline, width=4)
+            photo = ImageTk.PhotoImage(image.resize((30, 30), Image.Resampling.LANCZOS), master=self)
+            self._control_images.append(photo)
+            return photo
+
+        disabled = face("#f4f5f6", "#e0e3e6", "#b7bec5")
+        names = {
+            "Run": ("Run",), "Control": ("Control", "Movement"),
+            "Stop": ("Stop", "MovementStop"), "Up": ("MovementUpActive",),
+            "Down": ("MovementDownActive",), "StopActive": ("MovementStopActive",),
+        }
+        palettes = {
+            "Run": ("#2278bd", "#104d89", "#103f71", "white"),
+            "Control": ("#ffffff", "#d3e0ed", "#899eb2", "#163552"),
+            "Stop": ("#fffafa", "#f7cece", "#cc8585", "#961717"),
+            "Up": ("#188252", "#095335", "#06452a", "white"),
+            "Down": ("#ba570d", "#833405", "#6f3008", "white"),
+            "StopActive": ("#cb3026", "#921811", "#791711", "white"),
+        }
+        for name, (top, bottom, outline, foreground) in palettes.items():
+            element = f"Panel{name}.face"
+            style.element_create(
+                element, "image", face(top, bottom, outline),
+                ("disabled", disabled),
+                ("pressed", face(bottom, top, outline, 0.92)),
+                ("active", face(top, bottom, outline, 1.08)),
+                border=(9, 14, 9, 14), padding=0, sticky="nsew",
+            )
+            label = ("Button.label", {"sticky": "nsew"})
+            padding = ("Button.padding", {"sticky": "nsew", "children": [label]})
+            focus = ("Button.focus", {"sticky": "nsew", "children": [padding]})
+            for variant in names[name]:
+                button = f"{variant}.TButton"
+                style.layout(button, [(element, {"sticky": "nsew", "children": [focus]})])
+                style.configure(button, foreground=foreground, padding=(8, 5))
+                if variant.startswith("Movement"):
+                    style.configure(button, font=("Segoe UI Symbol", 10, "bold"))
+                style.map(button, foreground=[("disabled", "#687481")])
 
     def _on_language_changed(self, _event=None) -> None:
         selected = self.language_var.get()
@@ -732,7 +749,7 @@ class TestProLabApp(tk.Tk):
         ).pack(side="left", padx=(0, 9))
 
         body = ttk.Panedwindow(self, orient="horizontal")
-        body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        body.pack(fill="both", expand=True, padx=10, pady=(0, 2))
         left = ttk.Frame(body, padding=8)
         right = ttk.Frame(body, padding=8)
         body.add(left, weight=1)
@@ -879,20 +896,26 @@ class TestProLabApp(tk.Tk):
         self.run_button = ttk.Button(
             run_controls,
             text=tr("▶ Executar ensaio"),
+            style="Run.TButton",
             command=self._start,
         )
         self.run_button.pack(side="left")
-        self.pause_button = ttk.Button(run_controls, text=tr("Pausar"), command=self._toggle_pause)
+        self.pause_button = ttk.Button(
+            run_controls, text=tr("Pausar"), style="Control.TButton", command=self._toggle_pause
+        )
         self.pause_button.pack(side="left", padx=5)
         self.stop_button = ttk.Button(
             run_controls,
             text=tr("■ Parar"),
-            style="Danger.TButton",
+            style="Stop.TButton",
             command=self._stop,
         )
         self.stop_button.pack(side="left")
         self.machine_state_var = tk.StringVar(value=tr("Pronta em modo local"))
-        ttk.Label(run_controls, textvariable=self.machine_state_var).pack(side="right")
+        ttk.Label(
+            run_controls, textvariable=self.machine_state_var, style="Machine.TLabel",
+            width=1, anchor="center",
+        ).pack(side="right", fill="x", expand=True, padx=(10, 0))
 
         manual = ttk.LabelFrame(controls, text=tr("Movimentação manual"), padding=8)
         manual.pack(fill="x", pady=(10, 0))
@@ -945,16 +968,19 @@ class TestProLabApp(tk.Tk):
         ttk.Button(
             reference_buttons,
             text=tr("↶ Retornar posição"),
+            style="Control.TButton",
             command=self._return_position,
         ).pack(side="left", padx=3)
         ttk.Button(
             reference_buttons,
             text=tr("◎ Zerar posição"),
+            style="Control.TButton",
             command=self._zero_position,
         ).pack(side="left", padx=3)
         ttk.Button(
             reference_buttons,
             text=tr("Ø Zerar carga"),
+            style="Control.TButton",
             command=self._zero_force,
         ).pack(side="left", padx=3)
 
@@ -1108,7 +1134,18 @@ class TestProLabApp(tk.Tk):
         self.status_var = tk.StringVar(
             value=tr("Sistema pronto em modo local. A maquina pode permanecer offline.")
         )
-        ttk.Label(self, textvariable=self.status_var, relief="sunken", anchor="w", padding=5).pack(fill="x", side="bottom")
+        status_bar = tk.Frame(self, height=46, relief="sunken", borderwidth=1)
+        status_bar.pack(fill="x", side="bottom")
+        status_bar.pack_propagate(False)
+        status_label = ttk.Label(
+            status_bar,
+            textvariable=self.status_var,
+            anchor="w",
+            justify="left",
+            padding=(7, 2),
+            wraplength=0,
+        )
+        status_label.pack(fill="both", expand=True)
         self._update_execution_controls()
 
     def _update_execution_controls(self) -> None:
@@ -3438,7 +3475,7 @@ class TestProLabApp(tk.Tk):
             tree.selection_remove(item)
         else:
             tree.selection_add(item)
-            tree.focus(item)
+        tree.focus(item)
         self._sync_run_checkboxes(tree)
         return "break"
 
@@ -3837,15 +3874,18 @@ class TestProLabApp(tk.Tk):
 
         def selected_run():
             selection = tree.selection()
-            if not selection:
+            focused = tree.focus()
+            if focused and tree.exists(focused):
+                item = focused
+            elif selection:
+                item = selection[0]
+            else:
                 messagebox.showinfo(
                     tr("Histórico"),
                     tr("Selecione um ensaio na lista."),
                     parent=window,
                 )
                 return None
-            focused = tree.focus()
-            item = focused if focused in selection else selection[0]
             run_id = int(tree.item(item, "values")[0])
             run = self.repository.get_run(run_id)
             if run is None:

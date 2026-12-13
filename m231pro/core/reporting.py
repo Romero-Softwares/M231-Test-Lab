@@ -585,12 +585,11 @@ def _draw_graph(
         [sample.time_s for sample in samples]
         if use_time_axis
         else [
-            displacement_for_display(
+            position_for_display(
                 initial_position_mm,
                 sample.position_mm,
-                sample.action,
                 specimen_type,
-            )
+            ) - float(initial_position_mm)
             for sample in samples
         ]
     )
